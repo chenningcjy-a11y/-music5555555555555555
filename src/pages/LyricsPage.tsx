@@ -14,8 +14,9 @@ import {
 import { LyricsEditorModal } from '../components/lyrics/LyricsEditorModal';
 import { LyricsSearchModal } from '../components/lyrics/LyricsSearchModal';
 import { LyricsView } from '../components/lyrics/LyricsView';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic, usePlaybackTime } from '../context/MusicContext';
-import { formatTime } from '../utils/constants';
+import { formatTime, resolveLiquidTypography } from '../utils/constants';
 
 export const LyricsPage: React.FC = () => {
   const {
@@ -35,6 +36,7 @@ export const LyricsPage: React.FC = () => {
     showToast,
   } = useMusic();
   const { currentTime, duration } = usePlaybackTime();
+  const { confirmDanger } = useConfirmDialog();
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -52,6 +54,10 @@ export const LyricsPage: React.FC = () => {
 
   const offsetMs = currentTrack?.lyricsOffsetMs || 0;
   const effectiveDuration = duration > 0 ? duration : currentTrack?.duration || 0;
+  const liquidTypo = resolveLiquidTypography(personalization);
+  const isLiquidLyricsActive =
+    liquidTypo.enabled &&
+    (liquidTypo.placementMode === 'all' || liquidTypo.targets.lyrics);
 
   return (
     <div className="h-full flex flex-col px-4 sm:px-6 lg:px-10 py-5 gap-5 overflow-hidden">
@@ -81,10 +87,16 @@ export const LyricsPage: React.FC = () => {
             )}
           </div>
           <div className="min-w-0">
-            <h1 className="font-display text-lg sm:text-xl font-semibold text-white truncate">
+            <h1
+              data-lg-target="title"
+              className="lumina-lg-title-main font-display text-lg sm:text-xl font-semibold text-white truncate"
+            >
               {currentTrack ? currentTrack.title : '歌词中心'}
             </h1>
-            <p className="text-xs sm:text-sm text-white/60 truncate mt-0.5">
+            <p
+              data-lg-target="title-sub"
+              className="lumina-lg-title-sub text-xs sm:text-sm text-white/60 truncate mt-0.5"
+            >
               {currentTrack
                 ? `${currentTrack.artist} · ${formatTime(currentTime)} / ${formatTime(
                     effectiveDuration
@@ -165,6 +177,7 @@ export const LyricsPage: React.FC = () => {
             palette={activePalette}
             showBilingual={personalization.showBilingualLyrics}
             showWordSync={personalization.showWordSync}
+            jumpStyle={personalization.lyricJumpStyle || 'silk'}
             onSeek={seekTo}
             onAdjustOffset={
               currentTrack
@@ -178,6 +191,7 @@ export const LyricsPage: React.FC = () => {
               currentTrack ? () => translateTrackLyrics(currentTrack.id) : undefined
             }
             isTranslating={isTranslatingLyrics}
+            liquidGlassActive={isLiquidLyricsActive}
           />
         </div>
 
@@ -234,7 +248,17 @@ export const LyricsPage: React.FC = () => {
             <button
               type="button"
               disabled={!currentTrack || offsetMs === 0}
-              onClick={() => currentTrack && updateLyricsOffset(currentTrack.id, 0)}
+              onClick={async () => {
+                if (!currentTrack) return;
+                const ok = await confirmDanger({
+                  title: '重置歌词时间偏移',
+                  message: `确定要将「${currentTrack.title}」当前的歌词时间偏移（${offsetMs > 0 ? '+' : ''}${(offsetMs / 1000).toFixed(1)}s）归零吗？`,
+                  confirmLabel: '确认归零',
+                  tone: 'warning',
+                });
+                if (!ok) return;
+                await updateLyricsOffset(currentTrack.id, 0);
+              }}
               className="w-full mt-2 py-2 rounded-xl bg-white/6 hover:bg-white/12 text-xs text-white/75 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
             >
               <RotateCcw className="w-3.5 h-3.5" />

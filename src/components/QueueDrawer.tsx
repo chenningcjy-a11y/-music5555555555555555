@@ -1,6 +1,7 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { ListMusic, Play, Trash2, X } from 'lucide-react';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic } from '../context/MusicContext';
 import { formatTime } from '../utils/constants';
 
@@ -19,6 +20,7 @@ export const QueueDrawer: React.FC = () => {
     clearQueue,
     activePalette,
   } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
 
   if (!isQueueOpen) return null;
 
@@ -53,7 +55,17 @@ export const QueueDrawer: React.FC = () => {
             {queuedTracks.length > 1 && (
               <button
                 type="button"
-                onClick={clearQueue}
+                onClick={async () => {
+                  const ok = await confirmDanger({
+                    title: '清空播放队列',
+                    message: `确定要清空当前播放队列中的 ${queuedTracks.length} 首曲目吗？`,
+                    detail: '仅清空待播列表，不会删除本地音乐库中的歌曲文件。',
+                    confirmLabel: '确认清空队列',
+                    tone: 'warning',
+                  });
+                  if (!ok) return;
+                  clearQueue();
+                }}
                 className="px-2.5 py-1.5 text-xs text-white/70 hover:text-white bg-white/6 hover:bg-white/12 rounded-lg transition-colors cursor-pointer"
               >
                 清空队列
@@ -135,7 +147,17 @@ export const QueueDrawer: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => removeFromQueue(track.id)}
+                    onClick={async () => {
+                      const ok = await confirmDanger({
+                        title: '移出播放队列',
+                        message: `确定要将「${track.title}」移出当前播放队列吗？`,
+                        detail: '歌曲文件仍保留在「我的音乐库」中。',
+                        confirmLabel: '确认移出',
+                        tone: 'warning',
+                      });
+                      if (!ok) return;
+                      removeFromQueue(track.id);
+                    }}
                     aria-label="移出队列"
                     className="p-2 rounded-lg text-white/40 hover:text-rose-300 hover:bg-white/10 transition-colors cursor-pointer"
                   >

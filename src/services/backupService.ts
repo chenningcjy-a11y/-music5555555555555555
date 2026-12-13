@@ -1,6 +1,9 @@
 import {
+  exportAiVaultPackage,
   fetchProviders,
   fetchStemServices,
+  importAiVaultPackage,
+  saveBuiltinPreferredModel,
   saveProvider,
   saveStemService,
   setActiveStemServiceId,
@@ -20,6 +23,7 @@ import {
   getAllTracks,
   getAudioBlob,
   getMvBlobById,
+  getMvExportCacheStats,
   getTrackStems,
   loadActiveAudioPresetId,
   loadAudioSettings,
@@ -46,6 +50,8 @@ import {
   AiProviderConfig,
   AiTaskRecord,
   AiTaskStatus,
+  AiVaultBackupPackage,
+  EncryptedAiKeyEnvelope,
   StemServiceConfig,
 } from '../types/ai';
 import {
@@ -224,6 +230,8 @@ export interface BackupManifestSummary {
   aiTasksCount: number;
   aiProvidersCount: number;
   stemServicesCount: number;
+  hasEncryptedAiKeys?: boolean;
+  aiEncryptedKeysCount?: number;
 }
 
 export interface LuminaBackupBundle {
@@ -246,10 +254,12 @@ export interface LuminaBackupBundle {
     playbackPrefs?: PlaybackPrefs;
   };
   aiConfigMetadata?: {
+    builtinPreferredModel?: string;
     defaultProviderId: string | null;
     providers: Array<Omit<AiProviderConfig, 'hasKey'>>;
     activeStemServiceId: string | null;
     stemServices: Array<Omit<StemServiceConfig, 'hasKey'>>;
+    encryptedVault?: EncryptedAiKeyEnvelope;
   };
 }
 
@@ -263,11 +273,14 @@ export interface BackupLocalInventory {
   pendingMvTimelinesCount: number;
   mvVideosCount: number;
   mvVideosBytes: number;
+  mvExportResultsCount: number;
+  mvExportResultsBytes: number;
   stemsCount: number;
   stemsBytes: number;
   savedAudioPresetsCount: number;
   aiTasksCount: number;
   aiProvidersCount: number;
+  aiSavedKeysCount: number;
   stemServicesCount: number;
 }
 
@@ -327,6 +340,8 @@ export interface BackupImportSummary {
   tasksRestored: number;
   tasksNormalizedToResubmit: number;
   aiProvidersSynced: number;
+  aiKeysRestored: number;
+  aiEncryptedKeysSkipped?: boolean;
 }
 
 interface ParsedTrackItem {
@@ -520,6 +535,7 @@ export async function getBackupLocalInventory(): Promise<BackupLocalInventory> {
     stemMetas,
     savedAudioPresets,
     aiTasks,
+    mvExportStats,
     providerResp,
     stemServiceResp,
   ] = await Promise.all([
@@ -530,6 +546,7 @@ export async function getBackupLocalInventory(): Promise<BackupLocalInventory> {
     getAllStemMetas(),
     loadSavedAudioPresets(),
     getAllAiTasks(),
+    getMvExportCacheStats(),
     fetchProviders().catch(() => ({
       defaultProviderId: null,
       providers: [] as AiProviderConfig[],
@@ -563,6 +580,10 @@ export async function getBackupLocalInventory(): Promise<BackupLocalInventory> {
     stemsBytes += (st.vocalSizeBytes || 0) + (st.instrumentalSizeBytes || 0);
   }
 
+  const aiSavedKeysCount =
+    (providerResp.providers || []).filter((p) => p.hasKey).length +
+    (stemServiceResp.services || []).filter((s) => s.kind !== 'builtin-mdx' && s.hasKey).length;
+
   return {
     tracksMetaCount: tracks.length,
     tracksAudioCount,
@@ -573,17 +594,21 @@ export async function getBackupLocalInventory(): Promise<BackupLocalInventory> {
     pendingMvTimelinesCount: pendingMvs.length,
     mvVideosCount,
     mvVideosBytes,
+    mvExportResultsCount: mvExportStats.count,
+    mvExportResultsBytes: mvExportStats.totalBytes,
     stemsCount: stemMetas.length,
     stemsBytes,
     savedAudioPresetsCount: savedAudioPresets.length,
     aiTasksCount: aiTasks.length,
     aiProvidersCount: providerResp.providers?.length || 0,
+    aiSavedKeysCount,
     stemServicesCount: stemServiceResp.services?.length || 0,
   };
 }
 
 async function gatherExportContext(
-  options: BackupSelectionOptions
+  options: BackupSelectionOptions,
+  aiVaultPassphrase?: string
 ): Promise<ExportContextData> {
   const needTracks = options.includeTracksMeta || options.includeTrackAudio;
   const [
@@ -598,8 +623,7 @@ async function gatherExportContext(
     activeAudioPresetId,
     personalization,
     playbackPrefs,
-    providerResp,
-    stemServiceResp,
+    vaultPackage,
   ] = await Promise.all([
     needTracks || options.includeMvTimelines || options.includeStems
       ? getAllTracks()
@@ -621,23 +645,36 @@ async function gatherExportContext(
     options.includePersonalization ? loadPersonalization() : Promise.resolve(undefined),
     options.includePersonalization ? loadPlaybackPrefs() : Promise.resolve(undefined),
     options.includeAiData
-      ? fetchProviders().catch(() => ({
-          defaultProviderId: null,
-          providers: [] as AiProviderConfig[],
-        }))
-      : Promise.resolve({
-          defaultProviderId: null,
-          providers: [] as AiProviderConfig[],
-        }),
-    options.includeAiData
-      ? fetchStemServices().catch(() => ({
-          activeStemServiceId: null,
-          services: [] as StemServiceConfig[],
-        }))
-      : Promise.resolve({
-          activeStemServiceId: null,
-          services: [] as StemServiceConfig[],
-        }),
+      ? exportAiVaultPackage(aiVaultPassphrase).catch(async (err) => {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('加密密码')) {
+            throw err;
+          }
+          // Fallback to non-secret read if backend vault-export unavailable
+          const [pResp, sResp] = await Promise.all([
+            fetchProviders().catch(() => ({
+              defaultProviderId: null,
+              builtinPreferredModel: 'gemini-4-hydrogen',
+              providers: [] as AiProviderConfig[],
+            })),
+            fetchStemServices().catch(() => ({
+              activeStemServiceId: null,
+              services: [] as StemServiceConfig[],
+            })),
+          ]);
+          const fallbackPkg: AiVaultBackupPackage = {
+            format: 'lumina-ai-center-package',
+            version: 1,
+            exportedAt: Date.now(),
+            builtinPreferredModel: pResp.builtinPreferredModel || 'gemini-4-hydrogen',
+            defaultProviderId: pResp.defaultProviderId,
+            providers: (pResp.providers || []).map(({ hasKey: _ignored, ...rest }) => rest),
+            activeStemServiceId: sResp.activeStemServiceId,
+            stemServices: (sResp.services || []).map(({ hasKey: _ignored, ...rest }) => rest),
+          };
+          return fallbackPkg;
+        })
+      : Promise.resolve(null),
   ]);
 
   const trackById = new Map<string, TrackMetadata>();
@@ -645,12 +682,30 @@ async function gatherExportContext(
     trackById.set(t.id, t);
   }
 
-  const safeProviders = (providerResp.providers || []).map(
-    ({ hasKey: _ignored, ...rest }) => rest
-  );
-  const safeStemServices = (stemServiceResp.services || []).map(
-    ({ hasKey: _ignored, ...rest }) => rest
-  );
+  let localBuiltinPreferred = 'gemini-4-hydrogen';
+  try {
+    const saved = window.localStorage.getItem('lumina_builtin_gemini_model')?.trim();
+    if (saved) localBuiltinPreferred = saved;
+  } catch {
+    // ignore storage errors
+  }
+
+  const aiConfigMetadata: NonNullable<LuminaBackupBundle['aiConfigMetadata']> = vaultPackage
+    ? {
+        builtinPreferredModel: vaultPackage.builtinPreferredModel || localBuiltinPreferred,
+        defaultProviderId: vaultPackage.defaultProviderId,
+        providers: vaultPackage.providers,
+        activeStemServiceId: vaultPackage.activeStemServiceId,
+        stemServices: vaultPackage.stemServices,
+        ...(vaultPackage.encryptedVault ? { encryptedVault: vaultPackage.encryptedVault } : {}),
+      }
+    : {
+        builtinPreferredModel: localBuiltinPreferred,
+        defaultProviderId: null,
+        providers: [],
+        activeStemServiceId: null,
+        stemServices: [],
+      };
 
   const tracksToExport = needTracks ? tracks : [];
   const mvsToExport =
@@ -690,8 +745,12 @@ async function gatherExportContext(
     savedAudioPresetsCount: options.includeAudioSettings ? savedAudioPresets.length : 0,
     hasPersonalization: Boolean(personalization || playbackPrefs),
     aiTasksCount: aiTasks.length,
-    aiProvidersCount: safeProviders.length,
-    stemServicesCount: safeStemServices.length,
+    aiProvidersCount: aiConfigMetadata.providers.length,
+    stemServicesCount: aiConfigMetadata.stemServices.length,
+    hasEncryptedAiKeys: Boolean(
+      aiConfigMetadata.encryptedVault && aiConfigMetadata.encryptedVault.keyCount > 0
+    ),
+    aiEncryptedKeysCount: aiConfigMetadata.encryptedVault?.keyCount || 0,
   };
 
   return {
@@ -707,12 +766,7 @@ async function gatherExportContext(
     activeAudioPresetId,
     personalization,
     playbackPrefs,
-    aiConfigMetadata: {
-      defaultProviderId: providerResp.defaultProviderId,
-      providers: safeProviders,
-      activeStemServiceId: stemServiceResp.activeStemServiceId,
-      stemServices: safeStemServices,
-    },
+    aiConfigMetadata,
     manifest,
     estimatedBinaryBytes,
   };
@@ -1417,11 +1471,12 @@ export async function exportLuminaBackup(
     mode?: ExportVolumeMode;
     maxVolumeBytes?: number;
     diskFileHandle?: FileSystemFileHandleLike | null;
+    aiVaultPassphrase?: string;
   },
   onProgress?: (label: string) => void
 ): Promise<ExportBackupResult> {
   onProgress?.('正在统计本地曲库与调整清单...');
-  const ctx = await gatherExportContext(options);
+  const ctx = await gatherExportContext(options, volumeOptions?.aiVaultPassphrase);
   const stamp = new Date().toISOString().slice(0, 10);
   const mode = volumeOptions?.mode || 'auto';
 
@@ -1971,6 +2026,11 @@ export async function inspectLuminaBackupFile(
         aiTasksCount: vol.aiTasks.length,
         aiProvidersCount: vol.aiConfigMetadata?.providers?.length || 0,
         stemServicesCount: vol.aiConfigMetadata?.stemServices?.length || 0,
+        hasEncryptedAiKeys: Boolean(
+          vol.aiConfigMetadata?.encryptedVault &&
+            vol.aiConfigMetadata.encryptedVault.keyCount > 0
+        ),
+        aiEncryptedKeysCount: vol.aiConfigMetadata?.encryptedVault?.keyCount || 0,
       };
       return {
         file,
@@ -2101,6 +2161,8 @@ export async function inspectLuminaBackupFiles(
     aiTasksCount: 0,
     aiProvidersCount: 0,
     stemServicesCount: 0,
+    hasEncryptedAiKeys: false,
+    aiEncryptedKeysCount: 0,
   };
 
   let totalSizeBytes = 0;
@@ -2127,6 +2189,11 @@ export async function inspectLuminaBackupFiles(
     combined.stemServicesCount = Math.max(
       combined.stemServicesCount,
       it.manifest.stemServicesCount
+    );
+    if (it.manifest.hasEncryptedAiKeys) combined.hasEncryptedAiKeys = true;
+    combined.aiEncryptedKeysCount = Math.max(
+      combined.aiEncryptedKeysCount || 0,
+      it.manifest.aiEncryptedKeysCount || 0
     );
   }
 
@@ -2237,12 +2304,64 @@ function findMatchingExistingMvMeta(
 }
 
 async function syncAiConfigMetadataToServer(
-  meta: LuminaBackupBundle['aiConfigMetadata']
-): Promise<number> {
-  if (!meta) return 0;
-  let synced = 0;
+  meta: LuminaBackupBundle['aiConfigMetadata'],
+  aiVaultPassphrase?: string,
+  importMode: 'merge' | 'replace' = 'merge'
+): Promise<{
+  synced: number;
+  keysRestored: number;
+  encryptedKeysSkipped: boolean;
+}> {
+  if (!meta) {
+    return { synced: 0, keysRestored: 0, encryptedKeysSkipped: false };
+  }
+
+  if (meta.builtinPreferredModel) {
+    try {
+      window.localStorage.setItem(
+        'lumina_builtin_gemini_model',
+        meta.builtinPreferredModel
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   try {
+    const res = await importAiVaultPackage({
+      pkg: {
+        format: 'lumina-ai-center-package',
+        version: 1,
+        exportedAt: Date.now(),
+        builtinPreferredModel: meta.builtinPreferredModel || 'gemini-4-hydrogen',
+        defaultProviderId: meta.defaultProviderId,
+        providers: meta.providers,
+        activeStemServiceId: meta.activeStemServiceId,
+        stemServices: meta.stemServices,
+        ...(meta.encryptedVault ? { encryptedVault: meta.encryptedVault } : {}),
+      },
+      passphrase: aiVaultPassphrase,
+      mode: importMode,
+    });
+    return {
+      synced: res.providersSynced,
+      keysRestored: res.keysRestored,
+      encryptedKeysSkipped: res.encryptedKeysSkipped,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('密码') || msg.includes('解密')) {
+      throw err;
+    }
+    // Fallback to individual REST calls if older server version
+  }
+
+  let synced = 0;
+  try {
+    if (meta.builtinPreferredModel) {
+      await saveBuiltinPreferredModel(meta.builtinPreferredModel).catch(() => {});
+    }
+
     const existingResp = await fetchProviders();
     const existingProviders = existingResp.providers || [];
     const mappedProviderIds: Record<string, string> = {};
@@ -2308,14 +2427,19 @@ async function syncAiConfigMetadataToServer(
     // Pure static deployments without /api backend ignore server vault sync silently
   }
 
-  return synced;
+  return {
+    synced,
+    keysRestored: 0,
+    encryptedKeysSkipped: Boolean(meta.encryptedVault && meta.encryptedVault.keyCount > 0),
+  };
 }
 
 export async function importLuminaBackupFiles(
   input: File[] | InspectedBackupBatch,
   options: BackupSelectionOptions = DEFAULT_BACKUP_EXPORT_OPTIONS,
   importMode: 'merge' | 'replace' = 'merge',
-  onProgress?: (label: string) => void
+  onProgress?: (label: string) => void,
+  extraOptions?: { aiVaultPassphrase?: string }
 ): Promise<BackupImportSummary> {
   await requestPersistentStorage();
 
@@ -2364,6 +2488,8 @@ export async function importLuminaBackupFiles(
   let tasksNormalizedToResubmit = 0;
   let tasksRestored = 0;
   let aiProvidersSynced = 0;
+  let aiKeysRestored = 0;
+  let aiEncryptedKeysSkipped = false;
 
   const pendingToUpsert: PendingMvTimelineRecord[] = [];
   const allPlaylistsData: Playlist[] = [];
@@ -3062,8 +3188,15 @@ export async function importLuminaBackupFiles(
     }
 
     if (aiConfigData) {
-      onProgress?.('正在同步 AI 服务商非敏感配置...');
-      aiProvidersSynced = await syncAiConfigMetadataToServer(aiConfigData);
+      onProgress?.('正在还原 AI 智能管理中心配置...');
+      const syncRes = await syncAiConfigMetadataToServer(
+        aiConfigData,
+        extraOptions?.aiVaultPassphrase,
+        importMode
+      );
+      aiProvidersSynced = syncRes.synced;
+      aiKeysRestored = syncRes.keysRestored;
+      aiEncryptedKeysSkipped = syncRes.encryptedKeysSkipped;
     }
   }
 
@@ -3082,6 +3215,8 @@ export async function importLuminaBackupFiles(
     tasksRestored,
     tasksNormalizedToResubmit,
     aiProvidersSynced,
+    aiKeysRestored,
+    aiEncryptedKeysSkipped,
   };
 }
 
@@ -3089,7 +3224,8 @@ export async function importLuminaBackup(
   file: File,
   options: BackupSelectionOptions = DEFAULT_BACKUP_EXPORT_OPTIONS,
   importMode: 'merge' | 'replace' = 'merge',
-  onProgress?: (label: string) => void
+  onProgress?: (label: string) => void,
+  extraOptions?: { aiVaultPassphrase?: string }
 ): Promise<BackupImportSummary> {
-  return importLuminaBackupFiles([file], options, importMode, onProgress);
+  return importLuminaBackupFiles([file], options, importMode, onProgress, extraOptions);
 }

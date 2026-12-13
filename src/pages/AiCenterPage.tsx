@@ -20,7 +20,7 @@ const SUB_TABS: {
 ];
 
 export const AiCenterPage: React.FC = () => {
-  const { aiSubTab, setAiSubTab, activeProvider, activeStemService } = useAi();
+  const { aiSubTab, setAiSubTab, activeProvider, selectedModel, activeStemService } = useAi();
   const { activePalette, setActivePage } = useMusic();
   const [replayTrigger, setReplayTrigger] = useState<{
     id: number;
@@ -61,7 +61,7 @@ export const AiCenterPage: React.FC = () => {
           </h1>
           <p className="text-xs sm:text-sm text-white/60 mt-1">
             {activeProvider
-              ? `默认对话服务：${activeProvider.name} (${activeProvider.model || '未选模型'})`
+              ? `默认对话服务：${activeProvider.name} (${selectedModel || activeProvider.model || '未选模型'})`
               : '尚未配置默认 AI 服务'}
             {' · '}
             {activeStemService && activeStemService.enabled

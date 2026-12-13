@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { LyricLine } from '../../types/music';
+import { LyricJumpStyle, LyricLine } from '../../types/music';
 import { findActiveLyricIndex, parseLrc } from '../../utils/lrcParser';
 
 interface FullscreenThreeLineLyricsProps {
   lyricsRaw?: string;
   currentTime: number;
   offsetMs?: number;
+  liquidGlassActive?: boolean;
+  jumpStyle?: LyricJumpStyle;
 }
 
 type FlowDirection = 'forward' | 'backward' | 'none';
@@ -16,6 +18,8 @@ interface LyricSlotProps {
   flowDirection: FlowDirection;
   staggerMs: number;
   introWaiting?: boolean;
+  liquidGlassActive?: boolean;
+  jumpStyle: LyricJumpStyle;
 }
 
 const LyricSlot: React.FC<LyricSlotProps> = ({
@@ -24,6 +28,8 @@ const LyricSlot: React.FC<LyricSlotProps> = ({
   flowDirection,
   staggerMs,
   introWaiting,
+  liquidGlassActive = false,
+  jumpStyle,
 }) => {
   if (!line) {
     return (
@@ -43,14 +49,14 @@ const LyricSlot: React.FC<LyricSlotProps> = ({
   const isCurrent = role === 'current';
   const flowAnimClass =
     flowDirection === 'forward'
-      ? 'lumina-lyric-flow-forward'
+      ? `lumina-lyric-jump-${jumpStyle}-forward`
       : flowDirection === 'backward'
-      ? 'lumina-lyric-flow-backward'
+      ? `lumina-lyric-jump-${jumpStyle}-backward`
       : '';
 
   return (
     <div
-      className={`min-h-[68px] sm:min-h-[76px] flex flex-col justify-center transition-[opacity,transform] duration-[560ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+      className={`w-full min-w-0 min-h-[68px] sm:min-h-[76px] pr-6 sm:pr-8 box-border flex flex-col justify-center transition-[opacity,transform] duration-[560ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
         isCurrent
           ? 'opacity-100 scale-[1.02] translate-x-1.5 origin-left'
           : role === 'prev'
@@ -68,28 +74,38 @@ const LyricSlot: React.FC<LyricSlotProps> = ({
         }
       >
         <p
+          data-lg-target="lyrics"
           className={`font-display leading-[1.35] tracking-[-0.01em] break-words transition-colors duration-[480ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
             isCurrent
-              ? 'text-2xl sm:text-[28px] lg:text-[34px] font-semibold text-white'
-              : 'text-base sm:text-lg lg:text-xl font-normal text-white/80'
+              ? 'lumina-lg-lyric-active text-2xl sm:text-[28px] lg:text-[34px] font-semibold text-white'
+              : 'lumina-lg-lyric-idle text-base sm:text-lg lg:text-xl font-normal text-white/80'
           }`}
-          style={{
-            textShadow: isCurrent
-              ? '0 0 32px rgba(var(--fs-primary-rgb, 232, 67, 127), 0.65), 0 4px 18px rgba(0, 0, 0, 0.85)'
-              : '0 2px 12px rgba(0, 0, 0, 0.8)',
-          }}
+          style={
+            liquidGlassActive
+              ? undefined
+              : {
+                  textShadow: isCurrent
+                    ? '0 0 32px rgba(var(--fs-primary-rgb, 232, 67, 127), 0.65), 0 4px 18px rgba(0, 0, 0, 0.85)'
+                    : '0 2px 12px rgba(0, 0, 0, 0.8)',
+                }
+          }
         >
           {line.text}
         </p>
 
         {line.translation && (
           <p
-            className={`mt-1.5 leading-relaxed break-words transition-colors duration-[480ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            data-lg-target="lyrics-sub"
+            className={`lumina-lg-lyric-sub mt-1.5 leading-relaxed break-words transition-colors duration-[480ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
               isCurrent
                 ? 'text-sm sm:text-base lg:text-lg font-normal text-rose-50/88'
                 : 'text-xs sm:text-sm lg:text-[15px] font-light text-white/60'
             }`}
-            style={{ textShadow: '0 2px 10px rgba(0, 0, 0, 0.8)' }}
+            style={
+              liquidGlassActive
+                ? undefined
+                : { textShadow: '0 2px 10px rgba(0, 0, 0, 0.8)' }
+            }
           >
             {line.translation}
           </p>
@@ -103,6 +119,8 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
   lyricsRaw,
   currentTime,
   offsetMs = 0,
+  liquidGlassActive = false,
+  jumpStyle = 'silk',
 }) => {
   const parsed = useMemo(() => parseLrc(lyricsRaw), [lyricsRaw]);
 
@@ -165,15 +183,17 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
 
   return (
     <div
-      className="w-full h-full flex flex-col justify-center select-none overflow-hidden"
+      className="w-full min-w-0 h-full flex flex-col justify-center select-none overflow-visible"
       aria-live="polite"
     >
-      <div className="w-full max-w-xl mx-auto flex flex-col justify-center gap-6 sm:gap-8">
+      <div className="w-full max-w-xl min-w-0 mx-auto flex flex-col justify-center gap-6 sm:gap-8">
         <LyricSlot
           line={prevLine}
           role="prev"
           flowDirection={flowState.dir}
           staggerMs={isBackward ? 90 : 0}
+          liquidGlassActive={liquidGlassActive}
+          jumpStyle={jumpStyle}
         />
         <LyricSlot
           line={currentLine}
@@ -181,12 +201,16 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
           flowDirection={flowState.dir}
           staggerMs={45}
           introWaiting={isIntroWaiting}
+          liquidGlassActive={liquidGlassActive}
+          jumpStyle={jumpStyle}
         />
         <LyricSlot
           line={nextLine}
           role="next"
           flowDirection={flowState.dir}
           staggerMs={isBackward ? 0 : 90}
+          liquidGlassActive={liquidGlassActive}
+          jumpStyle={jumpStyle}
         />
       </div>
     </div>

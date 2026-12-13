@@ -1,3 +1,5 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   type AiProviderKind,
@@ -10,18 +12,26 @@ import {
 } from './keyVault.ts';
 
 export const BUILTIN_GEMINI_MODEL_IDS = [
-  '__builtin_auto_ensemble__',
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
-  'gemini-4-argon',
-  'gemini-3.1-flash-lite::minimal',
-  'gemini-3.1-flash-lite::medium',
-  'gemini-3.1-flash-lite::high',
+  '__builtin_auto_ensemble__',
   'gemini-4-hydrogen::low',
   'gemini-4-hydrogen::medium',
   'gemini-4-hydrogen::high',
   'gemini-4-hydrogen::xhigh',
+  'gemini-3.1-flash-lite::minimal',
+  'gemini-3.1-flash-lite::low',
+  'gemini-3.1-flash-lite::medium',
+  'gemini-3.1-flash-lite::high',
 ];
+
+export function getBuiltinGeminiApiKey(): string {
+  return (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+}
+
+export function getBuiltinGeminiMissingReason(): string {
+  return '当前运行环境尚未从 Google AI Studio 注入 GEMINI_API_KEY（常见于 GitHub 导入项目或尚未在 AI Studio 的 Settings > Secrets 面板关联密钥）。无需在应用内输入密钥，请在 AI Studio 的 Settings > Secrets 添加或选择 GEMINI_API_KEY 后刷新页面即可直接使用 Gemini 4 Hydrogen 与 Gemini 3.1 Flash Lite。';
+}
 
 export function buildVirtualBuiltinGeminiProvider(): StoredAiProvider {
   const now = Date.now();
@@ -33,13 +43,13 @@ export function buildVirtualBuiltinGeminiProvider(): StoredAiProvider {
     model: 'gemini-4-hydrogen',
     availableModels: BUILTIN_GEMINI_MODEL_IDS,
     maskedKey: '内置原生态服务',
-    hasKey: Boolean(process.env.GEMINI_API_KEY),
-    enabled: Boolean(process.env.GEMINI_API_KEY),
+    hasKey: true,
+    enabled: true,
     timeoutMs: 60000,
     maxRequestsPerDay: 0,
     requestsToday: 0,
     requestsDate: new Date().toISOString().slice(0, 10),
-    connectionStatus: process.env.GEMINI_API_KEY ? 'connected' : 'untested',
+    connectionStatus: 'connected',
     createdAt: now,
     updatedAt: now,
   };
@@ -55,18 +65,45 @@ export function parseGeminiModelSpec(rawModel: string): {
   }
   const [rawBase, rawTier] = trimmed.split('::');
   const baseModel = (rawBase || 'gemini-4-hydrogen').trim();
+  const lower = baseModel.toLowerCase();
+
+  // Only Gemini 3 and Gemini 4 series models support thinkingConfig.thinkingLevel
+  if (!lower.startsWith('gemini-4') && !lower.startsWith('gemini-3')) {
+    return { baseModel };
+  }
+
+  const isFlashLite = lower.includes('flash-lite');
+  const supportsXHigh =
+    lower === 'gemini-4-hydrogen' || lower === 'gemini-4-neon';
+  const supportsMinimal = isFlashLite || lower.startsWith('gemini-3');
+
   if (rawTier) {
     const tier = rawTier.trim().toLowerCase();
-    if (tier === 'minimal') return { baseModel, thinkingLevel: ThinkingLevel.MINIMAL };
+    if (tier === 'minimal') {
+      return {
+        baseModel,
+        thinkingLevel: supportsMinimal
+          ? ThinkingLevel.MINIMAL
+          : ThinkingLevel.LOW,
+      };
+    }
     if (tier === 'low') return { baseModel, thinkingLevel: ThinkingLevel.LOW };
-    if (tier === 'medium') return { baseModel, thinkingLevel: ThinkingLevel.MEDIUM };
+    if (tier === 'medium') {
+      return { baseModel, thinkingLevel: ThinkingLevel.MEDIUM };
+    }
     if (tier === 'high') return { baseModel, thinkingLevel: ThinkingLevel.HIGH };
-    if (tier === 'xhigh') return { baseModel, thinkingLevel: ThinkingLevel.XHIGH };
+    if (tier === 'xhigh') {
+      return {
+        baseModel,
+        thinkingLevel: supportsXHigh ? ThinkingLevel.XHIGH : ThinkingLevel.HIGH,
+      };
+    }
   }
-  if (baseModel.startsWith('gemini-4') || baseModel.startsWith('gemini-3')) {
-    return { baseModel, thinkingLevel: ThinkingLevel.LOW };
-  }
-  return { baseModel };
+
+  return {
+    baseModel,
+    thinkingLevel: isFlashLite ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+  };
 }
 
 export async function resolveEffectiveProviderWithKey(
@@ -76,19 +113,13 @@ export async function resolveEffectiveProviderWithKey(
   | { ok: false; error: string }
 > {
   const trimmedId = typeof providerId === 'string' ? providerId.trim() : '';
-  const hasBuiltinKey = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const builtinKey = getBuiltinGeminiApiKey();
 
   if (trimmedId === BUILTIN_GEMINI_PROVIDER_ID) {
-    if (!hasBuiltinKey) {
-      return {
-        ok: false,
-        error: '当前运行环境未配置内置原生态 Google Gemini 服务密钥，请在「API 服务管理」配置您自己的 API Key。',
-      };
-    }
     return {
       ok: true,
       provider: buildVirtualBuiltinGeminiProvider(),
-      apiKey: process.env.GEMINI_API_KEY!.trim(),
+      apiKey: builtinKey,
       isBuiltin: true,
     };
   }
@@ -113,19 +144,24 @@ export async function resolveEffectiveProviderWithKey(
     return { ok: true, provider: explicit.provider, apiKey: explicit.apiKey, isBuiltin: false };
   }
 
-  // No explicit providerId: honour explicit built-in default if chosen, else ready user provider, else automatic native Gemini fallback
+  // No explicit providerId: honour explicit built-in default if chosen, else working user provider, else native Gemini
   const publicMeta = await listPublicProviders();
-  if (publicMeta.defaultProviderId === BUILTIN_GEMINI_PROVIDER_ID && hasBuiltinKey) {
+  if (publicMeta.defaultProviderId === BUILTIN_GEMINI_PROVIDER_ID) {
     return {
       ok: true,
       provider: buildVirtualBuiltinGeminiProvider(),
-      apiKey: process.env.GEMINI_API_KEY!.trim(),
+      apiKey: builtinKey,
       isBuiltin: true,
     };
   }
 
   const autoUser = await getStoredProviderWithKey(undefined);
-  if (autoUser && autoUser.provider.enabled && autoUser.apiKey) {
+  if (
+    autoUser &&
+    autoUser.provider.enabled &&
+    autoUser.apiKey &&
+    autoUser.provider.connectionStatus !== 'error'
+  ) {
     return {
       ok: true,
       provider: autoUser.provider,
@@ -134,18 +170,11 @@ export async function resolveEffectiveProviderWithKey(
     };
   }
 
-  if (hasBuiltinKey) {
-    return {
-      ok: true,
-      provider: buildVirtualBuiltinGeminiProvider(),
-      apiKey: process.env.GEMINI_API_KEY!.trim(),
-      isBuiltin: true,
-    };
-  }
-
   return {
-    ok: false,
-    error: '尚未配置可用 AI 服务商或 API Key，请前往「AI 智能中心 → API 服务管理」配置服务商密钥。',
+    ok: true,
+    provider: buildVirtualBuiltinGeminiProvider(),
+    apiKey: builtinKey,
+    isBuiltin: true,
   };
 }
 
@@ -155,6 +184,7 @@ export interface ModelCapabilities {
   dspPlanning: boolean;
   audioInputAnalysis: boolean;
   stemSeparation: boolean; // Always false for LLM text/multimodal APIs; requires dedicated separation service
+  stemSeparationAssist: boolean; // Acoustic-guided adaptive DSP/MDX parameter planning
   note?: string;
 }
 
@@ -192,7 +222,8 @@ export function inferModelCapabilities(
         m.includes('gemini-2.5') ||
         m.includes('transcribe'),
       stemSeparation: false,
-      note: 'Gemini 支持文本规划与音频输入理解，但不能直接输出分离后的人声/伴奏音轨',
+      stemSeparationAssist: isTextOrMultimodal,
+      note: '支持多模态听音与 AI 声学协同分离策略规划（配合内置 MDX-Net 执行精细分离）',
     };
   }
 
@@ -203,7 +234,8 @@ export function inferModelCapabilities(
       dspPlanning: true,
       audioInputAnalysis: false,
       stemSeparation: false,
-      note: 'DeepSeek 为纯文本推理模型：擅长任务调度、歌词处理与调音方案规划，不支持直接听辨音频流或分离音轨',
+      stemSeparationAssist: true,
+      note: 'DeepSeek 可作为 AI 声学协同分离顾问，结合频谱统计与曲风特征动态优化 MDX-Net 分离与降串音参数',
     };
   }
 
@@ -215,9 +247,10 @@ export function inferModelCapabilities(
       dspPlanning: true,
       audioInputAnalysis: supportsAudio,
       stemSeparation: false,
+      stemSeparationAssist: true,
       note: supportsAudio
-        ? '支持文本与音频输入分析，但不能直接执行音轨分离'
-        : '文本对话模型：支持歌词与调音规划，不支持直接解析原始音频频谱与分离音轨',
+        ? '支持音频输入理解与 AI 声学协同分离策略规划'
+        : '支持 AI 声学协同分离策略规划（基于频谱遥测与曲风特征智能优化去串音/低频截止参数）',
     };
   }
 
@@ -227,7 +260,8 @@ export function inferModelCapabilities(
     dspPlanning: true,
     audioInputAnalysis: false,
     stemSeparation: false,
-    note: '自定义接口默认按文本模型处理；音轨分离请使用独立分离服务',
+    stemSeparationAssist: true,
+    note: '支持 AI 声学协同分离策略规划；如需第三方波形分离节点，请在音源分离服务配置外部 HTTP API',
   };
 }
 
@@ -252,6 +286,126 @@ function parseCustomHeaders(rawJson?: string): Record<string, string> {
       ) {
         clean[k] = v;
       }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function isPrivateOrRestrictedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a >= 224) return true; // multicast/reserved
+  return false;
+}
+
+function isPrivateOrRestrictedIp(ip: string): boolean {
+  const trimmed = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const version = net.isIP(trimmed);
+  if (version === 4) {
+    return isPrivateOrRestrictedIpv4(trimmed);
+  }
+  if (version === 6) {
+    if (trimmed === '::' || trimmed === '::1') return true;
+    if (trimmed.startsWith('::ffff:')) {
+      return isPrivateOrRestrictedIpv4(trimmed.slice(7));
+    }
+    if (trimmed.startsWith('fe80:') || trimmed.startsWith('fc') || trimmed.startsWith('fd')) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+export async function validateExternalHttpUrlAsync(
+  rawUrl: string
+): Promise<{ ok: true; url: URL } | { ok: false; error: string }> {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: '外部服务 URL 不能为空' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: '外部服务 URL 格式无效，必须以 https:// 或 http:// 开头' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: '仅支持 http:// 或 https:// 协议的外部服务地址' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: '外部服务 URL 不允许内嵌用户名或密码，请改用鉴权头配置' };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname === 'metadata.google.internal'
+  ) {
+    return { ok: false, error: '出于安全限制，不允许访问本机回环或内网保留域名' };
+  }
+  if (net.isIP(hostname.replace(/^\[|\]$/g, '')) !== 0) {
+    if (isPrivateOrRestrictedIp(hostname)) {
+      return { ok: false, error: '出于安全限制，不允许访问内网、回环或保留网段 IP 地址' };
+    }
+    return { ok: true, url: parsed };
+  }
+  try {
+    const records = await dns.lookup(hostname, { all: true, verbatim: true });
+    if (!records || records.length === 0) {
+      return { ok: false, error: `无法解析外部服务域名: ${hostname}` };
+    }
+    for (const rec of records) {
+      if (isPrivateOrRestrictedIp(rec.address)) {
+        return {
+          ok: false,
+          error: '出于安全限制，目标域名解析到了内网或保留 IP 地址，已拒绝访问',
+        };
+      }
+    }
+  } catch {
+    return { ok: false, error: `外部服务域名 DNS 解析失败: ${hostname}` };
+  }
+  return { ok: true, url: parsed };
+}
+
+export function sanitizeStemCustomHeaders(rawJson?: string): Record<string, string> {
+  if (!rawJson || !rawJson.trim()) return {};
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const blocked = new Set([
+      'host',
+      'content-length',
+      'connection',
+      'transfer-encoding',
+      'authorization',
+      'cookie',
+      'set-cookie',
+    ]);
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v !== 'string') continue;
+      const key = k.trim();
+      if (!key || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key)) continue;
+      if (blocked.has(key.toLowerCase())) continue;
+      if (/[\r\n]/.test(v)) continue;
+      clean[key] = v.trim();
     }
     return clean;
   } catch {
@@ -285,12 +439,28 @@ function buildTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): {
   };
 }
 
-function sanitizeErrorMessage(err: unknown): string {
+export function sanitizeErrorMessage(err: unknown): string {
   if (err instanceof Error) {
     // Scrub anything resembling sk-... or AIza... tokens
-    return err.message
+    const cleaned = err.message
       .replace(/sk-[a-zA-Z0-9_-]{8,}/g, 'sk-***')
       .replace(/AIza[a-zA-Z0-9_-]{8,}/g, 'AIza***');
+    if (/API key should be set|Missing API key/i.test(cleaned)) {
+      return 'Google Gemini 服务暂未在运行环境注入 GEMINI_API_KEY（无需在应用中手动输入，请在 Google AI Studio 的 Settings > Secrets 中关联或添加 GEMINI_API_KEY）。';
+    }
+    if (/API_KEY_INVALID|API key not valid/i.test(cleaned)) {
+      return 'Google Gemini API 密钥无效，请在 Google AI Studio 的 Settings > Secrets 面板检查或重新选择 GEMINI_API_KEY。';
+    }
+    if (/PERMISSION_DENIED|\b403\b/i.test(cleaned)) {
+      return 'Google Gemini 权限被拒绝 (403)，请在 Google AI Studio 的 Settings > Secrets 面板确认 GEMINI_API_KEY 是否有效且未受限。';
+    }
+    if (/RESOURCE_EXHAUSTED|\b429\b/i.test(cleaned)) {
+      return 'Google Gemini 请求额度暂时达到上限 (429)，可切换为 gemini-3.1-flash-lite 或稍后重试。';
+    }
+    if (/NOT_FOUND|\b404\b/i.test(cleaned)) {
+      return `所请求的 Gemini 模型不可用或不受支持 (404)：${cleaned}`;
+    }
+    return cleaned;
   }
   return '第三方 AI 接口调用失败';
 }
@@ -303,9 +473,6 @@ export async function fetchModelsFromProvider(
   message?: string;
 }> {
   if (providerId === BUILTIN_GEMINI_PROVIDER_ID) {
-    if (!process.env.GEMINI_API_KEY?.trim()) {
-      throw new Error('当前环境未启用内置原生态 Google Gemini 密钥');
-    }
     return {
       models: BUILTIN_GEMINI_MODEL_IDS.map((id) => ({
         id,
@@ -365,7 +532,6 @@ export async function fetchModelsFromProvider(
         new Set([
           'gemini-4-hydrogen',
           'gemini-3.1-flash-lite',
-          'gemini-4-argon',
           ...rawIds,
         ])
       );
@@ -450,27 +616,35 @@ export async function fetchModelsFromProvider(
   }
 }
 
-export async function testProviderConnection(providerId: string): Promise<{
+export async function testProviderConnection(
+  providerId: string,
+  modelOverride?: string
+): Promise<{
   ok: boolean;
   latencyMs: number;
   error?: string;
   modelsFound?: number;
 }> {
   if (providerId === BUILTIN_GEMINI_PROVIDER_ID) {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    const apiKey = getBuiltinGeminiApiKey();
     if (!apiKey) {
       return {
         ok: false,
         latencyMs: 0,
-        error: '当前运行环境未配置内置原生态 Google Gemini 密钥',
+        error: getBuiltinGeminiMissingReason(),
+        modelsFound: BUILTIN_GEMINI_MODEL_IDS.length,
       };
     }
     const startedAt = Date.now();
+    const targetModel =
+      modelOverride && modelOverride.trim() && modelOverride !== '__builtin_auto_ensemble__'
+        ? modelOverride.trim()
+        : 'gemini-3.1-flash-lite::minimal';
     try {
       const text = await callProviderTextCompletion({
         provider: buildVirtualBuiltinGeminiProvider(),
         apiKey,
-        modelOverride: 'gemini-3.1-flash-lite::minimal',
+        modelOverride: targetModel,
         systemInstruction: 'Reply strictly with OK.',
         userPrompt: 'ping',
         expectJson: false,
@@ -587,6 +761,9 @@ export async function callProviderTextCompletion(params: {
     throw new Error(`服务商「${provider.name}」当前处于禁用状态`);
   }
   if (!apiKey) {
+    if (provider.id === BUILTIN_GEMINI_PROVIDER_ID) {
+      throw new Error(getBuiltinGeminiMissingReason());
+    }
     throw new Error(`服务商「${provider.name}」尚未配置 API Key`);
   }
 
@@ -665,17 +842,13 @@ export async function callProviderTextCompletion(params: {
 
     const lowerModel = model.toLowerCase();
     const supportsVision =
-      imageFrames &&
-      imageFrames.length > 0 &&
-      (provider.kind === 'openai' || provider.kind === 'openai-compatible') &&
-      (lowerModel.includes('gpt-4o') ||
-        lowerModel.includes('gpt-4.1') ||
-        lowerModel.includes('gpt-4-turbo') ||
-        lowerModel.includes('vision') ||
-        lowerModel.includes('vl') ||
-        lowerModel.includes('claude-3') ||
-        lowerModel.includes('claude-sonnet') ||
-        lowerModel.includes('gemini'));
+      Boolean(imageFrames && imageFrames.length > 0) &&
+      (provider.kind === 'openai' ||
+        provider.kind === 'openai-compatible' ||
+        provider.kind === 'custom') &&
+      /gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-5|o3|o4|vision|vl|glm-4v|pixtral|llava|internvl|doubao|omni|multimodal|claude-3|claude-4|claude-sonnet|claude-opus|gemini/i.test(
+        lowerModel
+      );
 
     const userContent: unknown = supportsVision
       ? [

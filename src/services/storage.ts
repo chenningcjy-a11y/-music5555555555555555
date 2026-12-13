@@ -117,6 +117,20 @@ export async function getAllTracks(): Promise<TrackMetadata[]> {
   return (items as TrackMetadata[]).sort((a, b) => a.addedAt - b.addedAt);
 }
 
+export async function getTrackById(
+  trackId: string
+): Promise<TrackMetadata | undefined> {
+  try {
+    const db = await openDatabase();
+    const tx = db.transaction(STORE_TRACKS, 'readonly');
+    return (await wrapRequest(
+      tx.objectStore(STORE_TRACKS).get(trackId)
+    )) as TrackMetadata | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function saveTrackWithBlob(
   track: TrackMetadata,
   blob?: Blob
@@ -359,11 +373,36 @@ export async function saveActiveAudioPresetId(id: string | null): Promise<void> 
   await setSetting(ACTIVE_AUDIO_PRESET_ID_KEY, id);
 }
 
-export const loadPersonalization = () =>
-  getSetting<PersonalizationSettings>('personalization', DEFAULT_PERSONALIZATION);
+export function normalizePersonalization(
+  raw?: Partial<PersonalizationSettings> | null
+): PersonalizationSettings {
+  const merged = {
+    ...DEFAULT_PERSONALIZATION,
+    ...(raw || {}),
+  };
+  return {
+    ...merged,
+    liquidTypography: {
+      ...(DEFAULT_PERSONALIZATION.liquidTypography!),
+      ...(raw?.liquidTypography || {}),
+      targets: {
+        ...(DEFAULT_PERSONALIZATION.liquidTypography!.targets),
+        ...(raw?.liquidTypography?.targets || {}),
+      },
+    },
+  };
+}
+
+export const loadPersonalization = async (): Promise<PersonalizationSettings> => {
+  const raw = await getSetting<PersonalizationSettings>(
+    'personalization',
+    DEFAULT_PERSONALIZATION
+  );
+  return normalizePersonalization(raw);
+};
 
 export const savePersonalization = (s: PersonalizationSettings) =>
-  setSetting('personalization', s);
+  setSetting('personalization', normalizePersonalization(s));
 
 export const loadPlaybackPrefs = () =>
   getSetting<PlaybackPrefs>('playbackPrefs', DEFAULT_PLAYBACK_PREFS);
@@ -589,14 +628,14 @@ async function hydrateMvRecord(
   db: IDBDatabase,
   rec: TrackMvRecord
 ): Promise<TrackMvRecord> {
-  if (rec.videoBlob) return rec;
-  if (rec.sourceType !== 'local') return rec;
+  if (rec.videoBlob && rec.videoBlob.size > 0) return rec;
+  if (rec.sourceType === 'url' && rec.externalUrl) return rec;
   try {
     const tx = db.transaction(STORE_MV_BLOBS, 'readonly');
     const blob = (await wrapRequest(
       tx.objectStore(STORE_MV_BLOBS).get(rec.id)
     )) as Blob | undefined;
-    return blob ? { ...rec, videoBlob: blob } : rec;
+    return blob && blob.size > 0 ? { ...rec, videoBlob: blob } : rec;
   } catch {
     return rec;
   }
@@ -1175,4 +1214,418 @@ export async function deleteMvExportResult(taskId: string): Promise<void> {
   } catch {
     // Non-fatal
   }
+}
+
+export async function deleteMvExportResultAndCheckpoints(taskId: string): Promise<number> {
+  let freedBytes = 0;
+  try {
+    const existing = await getMvExportResult(taskId);
+    if (existing) {
+      freedBytes += existing.blob?.size || existing.sizeBytes || 0;
+    }
+    const cp = await loadMvExportCheckpoint(taskId);
+    if (cp) {
+      for (const batch of cp.batches) {
+        for (const vc of batch.videoChunks || []) {
+          freedBytes += vc.data?.byteLength || 0;
+        }
+        for (const ac of batch.audioChunks || []) {
+          freedBytes += ac.data?.byteLength || 0;
+        }
+      }
+    }
+  } catch {
+    // Ignore estimation error
+  }
+  await deleteMvExportResult(taskId);
+  await clearMvExportCheckpoint(taskId);
+  return freedBytes;
+}
+
+export async function getMvExportCacheStats(): Promise<{
+  count: number;
+  totalBytes: number;
+}> {
+  try {
+    const db = await openDatabase();
+    const resTx = db.transaction(STORE_MV_EXPORT_RESULTS, 'readonly');
+    const results = (await wrapRequest(
+      resTx.objectStore(STORE_MV_EXPORT_RESULTS).getAll()
+    )) as MvExportResultRecord[];
+
+    let totalBytes = 0;
+    for (const r of results) {
+      totalBytes += r.blob?.size || r.sizeBytes || 0;
+    }
+
+    const chunkTx = db.transaction(STORE_MV_EXPORT_CHUNKS, 'readonly');
+    const chunks = (await wrapRequest(
+      chunkTx.objectStore(STORE_MV_EXPORT_CHUNKS).getAll()
+    )) as MvExportChunkBatch[];
+    for (const batch of chunks) {
+      for (const vc of batch.videoChunks || []) {
+        totalBytes += vc.data?.byteLength || 0;
+      }
+      for (const ac of batch.audioChunks || []) {
+        totalBytes += ac.data?.byteLength || 0;
+      }
+    }
+
+    return {
+      count: results.length,
+      totalBytes,
+    };
+  } catch {
+    return { count: 0, totalBytes: 0 };
+  }
+}
+
+export type StorageCategoryId =
+  | 'audio'
+  | 'mvs'
+  | 'mvExports'
+  | 'stems'
+  | 'playlists'
+  | 'avatars'
+  | 'aiTasks';
+
+export interface StorageSubItem {
+  id: string;
+  label: string;
+  meta: string;
+  sizeBytes: number;
+  kind?: string;
+}
+
+export interface StorageCategoryBreakdown {
+  id: StorageCategoryId;
+  title: string;
+  description: string;
+  totalBytes: number;
+  itemCount: number;
+  items: StorageSubItem[];
+}
+
+function estimateJsonBytes(value: unknown): number {
+  try {
+    return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  } catch {
+    return 0;
+  }
+}
+
+export async function clearAllMvExportData(): Promise<void> {
+  try {
+    const db = await openDatabase();
+    const tx = db.transaction(
+      [STORE_MV_EXPORT_RESULTS, STORE_MV_EXPORT_CHECKPOINTS, STORE_MV_EXPORT_CHUNKS],
+      'readwrite'
+    );
+    tx.objectStore(STORE_MV_EXPORT_RESULTS).clear();
+    tx.objectStore(STORE_MV_EXPORT_CHECKPOINTS).clear();
+    tx.objectStore(STORE_MV_EXPORT_CHUNKS).clear();
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function clearAllArtistAvatars(): Promise<void> {
+  try {
+    const db = await openDatabase();
+    const tx = db.transaction(STORE_ARTIST_AVATARS, 'readwrite');
+    await wrapRequest(tx.objectStore(STORE_ARTIST_AVATARS).clear());
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function getDetailedStorageBreakdown(): Promise<StorageCategoryBreakdown[]> {
+  const db = await openDatabase();
+
+  // Read all records in parallel read-only transactions
+  const [
+    tracks,
+    blobKeys,
+    blobValues,
+    mvMetas,
+    mvBlobKeys,
+    mvBlobValues,
+    exportResults,
+    exportCheckpoints,
+    exportChunks,
+    stems,
+    playlists,
+    avatars,
+    aiTasks,
+  ] = await Promise.all([
+    wrapRequest(db.transaction(STORE_TRACKS, 'readonly').objectStore(STORE_TRACKS).getAll())
+      .then((v) => v as TrackMetadata[])
+      .catch(() => [] as TrackMetadata[]),
+    wrapRequest(db.transaction(STORE_BLOBS, 'readonly').objectStore(STORE_BLOBS).getAllKeys())
+      .then((v) => v as IDBValidKey[])
+      .catch(() => [] as IDBValidKey[]),
+    wrapRequest(db.transaction(STORE_BLOBS, 'readonly').objectStore(STORE_BLOBS).getAll())
+      .then((v) => v as Blob[])
+      .catch(() => [] as Blob[]),
+    wrapRequest(db.transaction(STORE_MVS, 'readonly').objectStore(STORE_MVS).getAll())
+      .then((v) => v as TrackMvRecord[])
+      .catch(() => [] as TrackMvRecord[]),
+    wrapRequest(db.transaction(STORE_MV_BLOBS, 'readonly').objectStore(STORE_MV_BLOBS).getAllKeys())
+      .then((v) => v as IDBValidKey[])
+      .catch(() => [] as IDBValidKey[]),
+    wrapRequest(db.transaction(STORE_MV_BLOBS, 'readonly').objectStore(STORE_MV_BLOBS).getAll())
+      .then((v) => v as Blob[])
+      .catch(() => [] as Blob[]),
+    wrapRequest(
+      db.transaction(STORE_MV_EXPORT_RESULTS, 'readonly').objectStore(STORE_MV_EXPORT_RESULTS).getAll()
+    )
+      .then((v) => v as MvExportResultRecord[])
+      .catch(() => [] as MvExportResultRecord[]),
+    wrapRequest(
+      db
+        .transaction(STORE_MV_EXPORT_CHECKPOINTS, 'readonly')
+        .objectStore(STORE_MV_EXPORT_CHECKPOINTS)
+        .getAll()
+    )
+      .then((v) => v as MvExportCheckpointMeta[])
+      .catch(() => [] as MvExportCheckpointMeta[]),
+    wrapRequest(
+      db.transaction(STORE_MV_EXPORT_CHUNKS, 'readonly').objectStore(STORE_MV_EXPORT_CHUNKS).getAll()
+    )
+      .then((v) => v as MvExportChunkBatch[])
+      .catch(() => [] as MvExportChunkBatch[]),
+    wrapRequest(db.transaction(STORE_STEMS, 'readonly').objectStore(STORE_STEMS).getAll())
+      .then((v) => v as TrackStemsRecord[])
+      .catch(() => [] as TrackStemsRecord[]),
+    wrapRequest(db.transaction(STORE_PLAYLISTS, 'readonly').objectStore(STORE_PLAYLISTS).getAll())
+      .then((v) => v as Playlist[])
+      .catch(() => [] as Playlist[]),
+    wrapRequest(
+      db.transaction(STORE_ARTIST_AVATARS, 'readonly').objectStore(STORE_ARTIST_AVATARS).getAll()
+    )
+      .then((v) => v as ArtistAvatarRecord[])
+      .catch(() => [] as ArtistAvatarRecord[]),
+    wrapRequest(db.transaction(STORE_AI_TASKS, 'readonly').objectStore(STORE_AI_TASKS).getAll())
+      .then((v) => v as AiTaskRecord[])
+      .catch(() => [] as AiTaskRecord[]),
+  ]);
+
+  const trackById = new Map<string, TrackMetadata>();
+  for (const t of tracks) trackById.set(t.id, t);
+
+  const audioSizeMap = new Map<string, number>();
+  blobKeys.forEach((k, idx) => {
+    const b = blobValues[idx];
+    audioSizeMap.set(String(k), b?.size || 0);
+  });
+
+  const mvSizeMap = new Map<string, number>();
+  mvBlobKeys.forEach((k, idx) => {
+    const b = mvBlobValues[idx];
+    mvSizeMap.set(String(k), b?.size || 0);
+  });
+
+  const taskById = new Map<string, AiTaskRecord>();
+  for (const task of aiTasks) taskById.set(task.id, task);
+
+  // 1. Audio tracks
+  const audioItems: StorageSubItem[] = tracks
+    .map((t) => {
+      const blobBytes = audioSizeMap.get(t.id) || 0;
+      const fallback = t.fileSize || 0;
+      return {
+        id: t.id,
+        label: t.title || '未命名曲目',
+        meta: `${t.artist || '未知艺人'}${t.album ? ` · ${t.album}` : ''}`,
+        sizeBytes: blobBytes || fallback,
+        kind: 'track',
+      };
+    })
+    .sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  // 2. Bound MV videos
+  const mvItems: StorageSubItem[] = mvMetas
+    .map((mv) => {
+      const linkedTrack = trackById.get(mv.trackId);
+      const blobBytes = mvSizeMap.get(mv.id) || mv.videoBlob?.size || 0;
+      const isExternalUrl = mv.sourceType === 'url';
+      return {
+        id: mv.id,
+        label: mv.title || mv.fileName || '未命名 MV',
+        meta: `${linkedTrack ? `关联：${linkedTrack.title}` : '本地 MV'} · ${
+          isExternalUrl ? '外链' : '本地视频'
+        }`,
+        sizeBytes: isExternalUrl ? estimateJsonBytes(mv) : blobBytes,
+        kind: 'mv',
+      };
+    })
+    .sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  // 3. Exported MV videos (MV + lyrics + album bundled video exports + checkpoints)
+  const chunkBytesByTask = new Map<string, number>();
+  for (const batch of exportChunks) {
+    let bytes = chunkBytesByTask.get(batch.taskId) || 0;
+    for (const vc of batch.videoChunks || []) bytes += vc.data?.byteLength || 0;
+    for (const ac of batch.audioChunks || []) bytes += ac.data?.byteLength || 0;
+    chunkBytesByTask.set(batch.taskId, bytes);
+  }
+
+  const mvExportItems: StorageSubItem[] = [];
+  const seenExportTasks = new Set<string>();
+  for (const res of exportResults) {
+    seenExportTasks.add(res.taskId);
+    const task = taskById.get(res.taskId);
+    mvExportItems.push({
+      id: res.taskId,
+      label: res.fileName || task?.sourceTrackTitle || task?.taskName || '导出 MV 视频',
+      meta: `已完成导出 · ${res.mimeType || 'video/mp4'}${
+        task?.sourceTrackTitle ? ` · ${task.sourceTrackTitle}` : ''
+      }`,
+      sizeBytes: (res.blob?.size || res.sizeBytes || 0) + (chunkBytesByTask.get(res.taskId) || 0),
+      kind: 'result',
+    });
+  }
+  for (const cp of exportCheckpoints) {
+    if (seenExportTasks.has(cp.taskId)) continue;
+    const task = taskById.get(cp.taskId);
+    mvExportItems.push({
+      id: cp.taskId,
+      label:
+        cp.mvFileName ||
+        task?.sourceTrackTitle ||
+        task?.taskName ||
+        `MV 导出分片缓存 (${cp.taskId.slice(0, 6)})`,
+      meta: `断点缓存 · ${cp.width}×${cp.height} ${cp.fps}fps`,
+      sizeBytes: chunkBytesByTask.get(cp.taskId) || 0,
+      kind: 'checkpoint',
+    });
+  }
+  // Orphaned chunks without meta or result
+  for (const [taskId, bytes] of chunkBytesByTask.entries()) {
+    if (seenExportTasks.has(taskId)) continue;
+    if (exportCheckpoints.some((c) => c.taskId === taskId)) continue;
+    mvExportItems.push({
+      id: taskId,
+      label: `残留导出缓存 (${taskId.slice(0, 8)})`,
+      meta: '未完成或残留分片数据',
+      sizeBytes: bytes,
+      kind: 'checkpoint',
+    });
+  }
+  mvExportItems.sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  // 4. AI Separated Stems
+  const stemItems: StorageSubItem[] = stems
+    .map((s) => {
+      const t = trackById.get(s.trackId);
+      const bytes = (s.vocalBlob?.size || 0) + (s.instrumentalBlob?.size || 0);
+      return {
+        id: s.trackId,
+        label: t ? `${t.title}` : `音轨 ${s.trackId.slice(0, 8)}`,
+        meta: `${t?.artist || '未知艺人'} · 人声 + 伴奏 (${s.modelName || 'AI 分离'})`,
+        sizeBytes: bytes,
+        kind: 'stem',
+      };
+    })
+    .sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  // 5. Playlists
+  const playlistItems: StorageSubItem[] = playlists
+    .map((p) => ({
+      id: p.id,
+      label: p.name || '未命名歌单',
+      meta: `包含 ${p.trackIds?.length || 0} 首曲目`,
+      sizeBytes: estimateJsonBytes(p),
+      kind: 'playlist',
+    }))
+    .sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  // 6. Artist Avatars
+  const avatarItems: StorageSubItem[] = avatars
+    .map((a) => ({
+      id: a.artistKey,
+      label: a.artistName || a.artistKey,
+      meta: a.isCustom ? '自定义头像' : a.sourceName || '在线缓存头像',
+      sizeBytes: (a.dataUrl?.length || 0) + estimateJsonBytes(a.candidates || []),
+      kind: 'avatar',
+    }))
+    .sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  // 7. AI Task History
+  const aiTaskItems: StorageSubItem[] = aiTasks
+    .map((t) => ({
+      id: t.id,
+      label: t.taskName || t.sourceTrackTitle || 'AI 任务记录',
+      meta: `${t.category} · ${t.status}`,
+      sizeBytes: estimateJsonBytes(t),
+      kind: 'aiTask',
+    }))
+    .sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+  const sumBytes = (arr: StorageSubItem[]) =>
+    arr.reduce((acc, item) => acc + (Number.isFinite(item.sizeBytes) ? item.sizeBytes : 0), 0);
+
+  return [
+    {
+      id: 'mvExports',
+      title: '导出的 MV 融合视频（MV + 歌词 + 专辑）',
+      description: '已生成的 MV 歌词专辑打包导出视频及断点分片缓存',
+      totalBytes: sumBytes(mvExportItems),
+      itemCount: mvExportItems.length,
+      items: mvExportItems,
+    },
+    {
+      id: 'mvs',
+      title: '绑定 MV 视频素材',
+      description: '导入并关联到歌曲的本地 MV 视频及时间轴元数据',
+      totalBytes: sumBytes(mvItems),
+      itemCount: mvItems.length,
+      items: mvItems,
+    },
+    {
+      id: 'audio',
+      title: '歌曲与无损音频',
+      description: '曲库中保存的音频文件、封面与歌词元数据',
+      totalBytes: sumBytes(audioItems),
+      itemCount: audioItems.length,
+      items: audioItems,
+    },
+    {
+      id: 'stems',
+      title: 'AI 分离音轨（人声与伴奏）',
+      description: '本地缓存的人声与伴奏双轨音频数据',
+      totalBytes: sumBytes(stemItems),
+      itemCount: stemItems.length,
+      items: stemItems,
+    },
+    {
+      id: 'playlists',
+      title: '歌单与播放列表',
+      description: '自建歌单与收藏列表元数据',
+      totalBytes: sumBytes(playlistItems),
+      itemCount: playlistItems.length,
+      items: playlistItems,
+    },
+    {
+      id: 'avatars',
+      title: '歌手头像缓存',
+      description: '自动匹配或自定义的歌手头像图片缓存',
+      totalBytes: sumBytes(avatarItems),
+      itemCount: avatarItems.length,
+      items: avatarItems,
+    },
+    {
+      id: 'aiTasks',
+      title: 'AI 任务与历史记录',
+      description: '任务中心保存的处理记录与执行日志',
+      totalBytes: sumBytes(aiTaskItems),
+      itemCount: aiTaskItems.length,
+      items: aiTaskItems,
+    },
+  ];
 }

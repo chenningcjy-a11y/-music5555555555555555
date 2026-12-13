@@ -5,12 +5,16 @@ import {
   clearProviderKey,
   deleteProvider,
   deleteStemService,
+  exportAiVaultPackage,
   getActiveStemServiceWithKey,
+  getStemServiceWithKeyById,
   getStoredProviderWithKey,
+  importAiVaultPackage,
   listPublicProviders,
   listPublicStemServices,
   recordStemServiceProbeResult,
   setActiveStemService,
+  setBuiltinPreferredModel,
   setDefaultProvider,
   upsertProvider,
   upsertStemService,
@@ -21,50 +25,203 @@ import {
   callProviderTextCompletion,
   extractJsonFromLlmText,
   fetchModelsFromProvider,
+  getBuiltinGeminiApiKey,
+  getBuiltinGeminiMissingReason,
   inferModelCapabilities,
+  parseGeminiModelSpec,
   resolveEffectiveProviderWithKey,
+  sanitizeErrorMessage,
+  sanitizeStemCustomHeaders,
   testProviderConnection,
+  validateExternalHttpUrlAsync,
 } from './providerClient.ts';
+import { createCompletedRemoteStemJob } from './stemJobQueue.ts';
 
 function joinBaseAndPath(baseUrl: string, endpointPath: string): string {
   const b = (baseUrl || '').trim().replace(/\/+$/, '');
   const p = (endpointPath || '/separate').trim();
   if (!b) return '';
+  if (!p || p === '/') return b;
   return p.startsWith('/') ? `${b}${p}` : `${b}/${p}`;
+}
+
+function buildStemRemoteHeaders(
+  service: {
+    authHeaderName?: string;
+    authPrefix?: string;
+    customHeadersJson?: string;
+  },
+  apiKey: string
+): Record<string, string> {
+  const headers: Record<string, string> = sanitizeStemCustomHeaders(
+    service.customHeadersJson
+  );
+  if (apiKey) {
+    const rawHeaderName = (service.authHeaderName || 'Authorization').trim();
+    const safeHeaderName = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(rawHeaderName)
+      ? rawHeaderName
+      : 'Authorization';
+    const prefix = typeof service.authPrefix === 'string' ? service.authPrefix.trim() : 'Bearer';
+    headers[safeHeaderName] = prefix ? `${prefix} ${apiKey}` : apiKey;
+  }
+  return headers;
+}
+
+function pickFirstString(
+  sources: Array<Record<string, unknown>>,
+  keys: string[]
+): string | null {
+  for (const src of sources) {
+    for (const k of keys) {
+      const val = src[k];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return null;
+}
+
+function extractRemoteStemPayload(rawJson: unknown): {
+  vocalBase64: string | null;
+  instrumentalBase64: string | null;
+  vocalUrl: string | null;
+  instrumentalUrl: string | null;
+  error: string | null;
+} {
+  if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+    return {
+      vocalBase64: null,
+      instrumentalBase64: null,
+      vocalUrl: null,
+      instrumentalUrl: null,
+      error: null,
+    };
+  }
+  const root = rawJson as Record<string, unknown>;
+  const candidates: Array<Record<string, unknown>> = [root];
+  for (const nestedKey of ['data', 'output', 'result', 'stems']) {
+    const sub = root[nestedKey];
+    if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+      candidates.push(sub as Record<string, unknown>);
+    }
+  }
+
+  const errorStr = pickFirstString(candidates, ['error', 'err', 'message', 'detail']);
+
+  const vocalRaw = pickFirstString(candidates, [
+    'vocalBase64',
+    'vocalsBase64',
+    'vocal_base64',
+    'vocals_base64',
+    'vocal',
+    'vocals',
+  ]);
+  const instRaw = pickFirstString(candidates, [
+    'instrumentalBase64',
+    'instBase64',
+    'accompanimentBase64',
+    'noVocalsBase64',
+    'instrumental_base64',
+    'accompaniment_base64',
+    'no_vocals_base64',
+    'instrumental',
+    'accompaniment',
+    'no_vocals',
+  ]);
+
+  let vocalUrl = pickFirstString(candidates, [
+    'vocalUrl',
+    'vocalsUrl',
+    'vocal_url',
+    'vocals_url',
+  ]);
+  let instrumentalUrl = pickFirstString(candidates, [
+    'instrumentalUrl',
+    'accompanimentUrl',
+    'noVocalsUrl',
+    'instrumental_url',
+    'accompaniment_url',
+    'no_vocals_url',
+  ]);
+
+  let vocalBase64: string | null = null;
+  let instrumentalBase64: string | null = null;
+
+  if (vocalRaw) {
+    if (/^https?:\/\//i.test(vocalRaw) || vocalRaw.startsWith('/')) {
+      vocalUrl = vocalUrl || vocalRaw;
+    } else {
+      vocalBase64 = vocalRaw;
+    }
+  }
+
+  if (instRaw) {
+    if (/^https?:\/\//i.test(instRaw) || instRaw.startsWith('/')) {
+      instrumentalUrl = instrumentalUrl || instRaw;
+    } else {
+      instrumentalBase64 = instRaw;
+    }
+  }
+
+  return {
+    vocalBase64,
+    instrumentalBase64,
+    vocalUrl,
+    instrumentalUrl,
+    error: errorStr && !vocalBase64 && !vocalUrl ? errorStr : null,
+  };
+}
+
+function decodeBase64AudioBuffer(raw: string): Buffer {
+  const clean = raw.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+  return Buffer.from(clean, 'base64');
 }
 
 export function createAiRouter(): Router {
   const router = Router();
 
-  // Remote stem separation proxy (accepts raw audio binary, forwards multipart to configured remote Demucs/Spleeter server)
+  // Remote stem separation proxy (accepts raw audio binary, forwards multipart or json-base64 to configured custom/Demucs server & saves WAVs cleanly as downloadable job)
   router.post(
     '/stem-remote/separate',
     express.raw({ type: '*/*', limit: '150mb' }),
     async (req, res) => {
       try {
-        const active = await getActiveStemServiceWithKey();
+        const requestedServiceId =
+          typeof req.query.serviceId === 'string' && req.query.serviceId.trim()
+            ? req.query.serviceId.trim()
+            : '';
+        const active = requestedServiceId
+          ? await getStemServiceWithKeyById(requestedServiceId)
+          : await getActiveStemServiceWithKey();
+
         if (!active || !active.service.enabled || active.service.kind === 'none') {
           res.status(400).json({
             error:
-              '尚未配置或启用独立音源分离服务。请前往「设置 → AI 智能中心 → API 服务管理」配置内置模型或外部 Demucs 服务。',
+              '尚未配置或启用独立音源分离服务。请前往「设置 → AI 智能中心 → API 服务管理」配置分离引擎。',
           });
           return;
         }
-        if (active.service.kind === 'builtin-mdx') {
+        if (
+          active.service.kind === 'builtin-mdx' ||
+          active.service.kind === 'custom-ai-hybrid'
+        ) {
           res.status(400).json({
-            error: '当前激活的是内置 UVR MDX-Net 引擎，请直接调用 /api/stems/separate 或本地推理。',
+            error: '当前选中的是内置 / 协同 MDX-Net 引擎，请调用 /api/stems/separate 或本地推理。',
           });
           return;
         }
 
-        const targetUrl = joinBaseAndPath(
+        const rawTargetUrl = joinBaseAndPath(
           active.service.baseUrl,
           active.service.endpointPath
         );
-        if (!targetUrl) {
-          res.status(400).json({ error: '外部音源分离服务的 Base URL 不能为空' });
+        const urlCheck = await validateExternalHttpUrlAsync(rawTargetUrl);
+        if (!urlCheck.ok) {
+          res.status(400).json({ error: urlCheck.error });
           return;
         }
+        const targetUrl = urlCheck.url.toString();
 
         const audioBuf = req.body as Buffer;
         if (!Buffer.isBuffer(audioBuf) || audioBuf.length === 0) {
@@ -76,13 +233,47 @@ export function createAiRouter(): Router {
           typeof req.query.filename === 'string'
             ? req.query.filename.slice(0, 120)
             : 'audio.wav';
+        const fileFieldName =
+          (active.service.fileFieldName || 'file').trim() || 'file';
+        const requestFormat =
+          active.service.requestFormat === 'json-base64' ? 'json-base64' : 'multipart';
 
-        const form = new FormData();
-        form.append(
-          'file',
-          new Blob([new Uint8Array(audioBuf)], { type: 'application/octet-stream' }),
-          filename
-        );
+        let extraParams: Record<string, unknown> = {};
+        if (active.service.extraParamsJson && active.service.extraParamsJson.trim()) {
+          try {
+            const parsedExtra = JSON.parse(active.service.extraParamsJson);
+            if (parsedExtra && typeof parsedExtra === 'object' && !Array.isArray(parsedExtra)) {
+              extraParams = parsedExtra as Record<string, unknown>;
+            }
+          } catch {
+            res.status(400).json({ error: '外部分离服务的附加请求参数 JSON 格式无效' });
+            return;
+          }
+        }
+
+        const headers = buildStemRemoteHeaders(active.service, active.apiKey);
+        let requestBody: BodyInit;
+
+        if (requestFormat === 'json-base64') {
+          headers['Content-Type'] = 'application/json';
+          requestBody = JSON.stringify({
+            ...extraParams,
+            [fileFieldName]: audioBuf.toString('base64'),
+            filename,
+          });
+        } else {
+          const form = new FormData();
+          form.append(
+            fileFieldName,
+            new Blob([new Uint8Array(audioBuf)], { type: 'application/octet-stream' }),
+            filename
+          );
+          for (const [k, v] of Object.entries(extraParams)) {
+            if (v === undefined || v === null) continue;
+            form.append(k, typeof v === 'string' ? v : JSON.stringify(v));
+          }
+          requestBody = form;
+        }
 
         const controller = new AbortController();
         const timer = setTimeout(
@@ -91,93 +282,146 @@ export function createAiRouter(): Router {
         );
 
         try {
-          const headers: Record<string, string> = {};
-          if (active.apiKey) {
-            headers.Authorization = `Bearer ${active.apiKey}`;
-          }
           const upstream = await fetch(targetUrl, {
             method: 'POST',
             headers,
-            body: form,
+            body: requestBody,
             signal: controller.signal,
           });
           if (!upstream.ok) {
             const errTxt = await upstream.text().catch(() => '');
             res.status(upstream.status).json({
-              error: `外部分离服务返回错误 (${upstream.status}): ${errTxt.slice(0, 200)}`,
+              error: `外部分离服务返回错误 (${upstream.status}): ${sanitizeErrorMessage(
+                new Error(errTxt.slice(0, 200))
+              )}`,
             });
             return;
           }
 
-          const json = (await upstream.json()) as {
-            vocalBase64?: string;
-            instrumentalBase64?: string;
-            vocalUrl?: string;
-            instrumentalUrl?: string;
-            error?: string;
-          };
+          const rawJson = await upstream.json().catch(() => null);
+          const extracted = extractRemoteStemPayload(rawJson);
 
-          if (json.error) {
-            res.status(502).json({ error: json.error });
+          if (extracted.error) {
+            res.status(502).json({
+              error: sanitizeErrorMessage(new Error(extracted.error)),
+            });
             return;
           }
 
-          let vocalBase64 = json.vocalBase64;
-          let instrumentalBase64 = json.instrumentalBase64;
+          const MAX_STEM_BYTES = 200 * 1024 * 1024;
+          let vocalBuffer: Buffer | null = extracted.vocalBase64
+            ? decodeBase64AudioBuffer(extracted.vocalBase64)
+            : null;
+          let instrumentalBuffer: Buffer | null = extracted.instrumentalBase64
+            ? decodeBase64AudioBuffer(extracted.instrumentalBase64)
+            : null;
 
-          if ((!vocalBase64 || !instrumentalBase64) && json.vocalUrl && json.instrumentalUrl) {
+          if (
+            (!vocalBuffer || vocalBuffer.byteLength === 0 || !instrumentalBuffer || instrumentalBuffer.byteLength === 0) &&
+            extracted.vocalUrl &&
+            extracted.instrumentalUrl
+          ) {
+            const resolvedVocalUrl = new URL(extracted.vocalUrl, targetUrl).toString();
+            const resolvedInstUrl = new URL(extracted.instrumentalUrl, targetUrl).toString();
+
+            const [vCheck, iCheck] = await Promise.all([
+              validateExternalHttpUrlAsync(resolvedVocalUrl),
+              validateExternalHttpUrlAsync(resolvedInstUrl),
+            ]);
+            if (!vCheck.ok || !iCheck.ok) {
+              res.status(502).json({
+                error: !vCheck.ok ? vCheck.error : !iCheck.ok ? iCheck.error : '外部音频地址非法',
+              });
+              return;
+            }
+
+            const fetchHeaders = buildStemRemoteHeaders(active.service, active.apiKey);
             const [vRes, iRes] = await Promise.all([
-              fetch(json.vocalUrl, { headers, signal: controller.signal }),
-              fetch(json.instrumentalUrl, { headers, signal: controller.signal }),
+              fetch(vCheck.url.toString(), { headers: fetchHeaders, signal: controller.signal }),
+              fetch(iCheck.url.toString(), { headers: fetchHeaders, signal: controller.signal }),
             ]);
             if (!vRes.ok || !iRes.ok) {
               res.status(502).json({ error: '从外部分离服务下载分轨音频失败' });
               return;
             }
-            const [vBuf, iBuf] = await Promise.all([
+            const vLenHeader = Number(vRes.headers.get('content-length') || 0);
+            const iLenHeader = Number(iRes.headers.get('content-length') || 0);
+            if (vLenHeader > MAX_STEM_BYTES || iLenHeader > MAX_STEM_BYTES) {
+              res.status(502).json({ error: '外部返回的音轨文件体积超过 200MB 安全上限' });
+              return;
+            }
+            const [vArr, iArr] = await Promise.all([
               vRes.arrayBuffer(),
               iRes.arrayBuffer(),
             ]);
-            vocalBase64 = Buffer.from(vBuf).toString('base64');
-            instrumentalBase64 = Buffer.from(iBuf).toString('base64');
+            vocalBuffer = Buffer.from(vArr);
+            instrumentalBuffer = Buffer.from(iArr);
           }
 
-          if (!vocalBase64 || !instrumentalBase64) {
+          if (
+            !vocalBuffer ||
+            vocalBuffer.byteLength === 0 ||
+            !instrumentalBuffer ||
+            instrumentalBuffer.byteLength === 0
+          ) {
             res.status(502).json({
               error:
-                '外部分离服务响应缺少 vocalBase64 / instrumentalBase64 或 vocalUrl / instrumentalUrl 字段',
+                '外部分离服务响应缺少有效分轨音频字段 (支持 vocalBase64/instrumentalBase64、vocals/accompaniment/no_vocals 或 vocalUrl/instrumentalUrl)',
             });
             return;
           }
 
-          res.json({
-            vocalBase64,
-            instrumentalBase64,
+          if (
+            vocalBuffer.byteLength > MAX_STEM_BYTES ||
+            instrumentalBuffer.byteLength > MAX_STEM_BYTES
+          ) {
+            res.status(502).json({ error: '外部返回的音轨文件体积超过 200MB 安全上限' });
+            return;
+          }
+
+          const savedJob = await createCompletedRemoteStemJob({
+            taskId: typeof req.query.taskId === 'string' ? req.query.taskId : undefined,
+            sourceTrackId:
+              typeof req.query.trackId === 'string' ? req.query.trackId : undefined,
+            sourceTrackTitle:
+              typeof req.query.title === 'string' ? req.query.title : undefined,
+            sourceTrackArtist:
+              typeof req.query.artist === 'string' ? req.query.artist : undefined,
             serviceName: active.service.name,
+            vocalBuffer,
+            instrumentalBuffer,
+          });
+
+          res.json({
+            jobId: savedJob.id,
+            serviceName: active.service.name,
+            vocalSizeBytes: savedJob.vocalSizeBytes,
+            instrumentalSizeBytes: savedJob.instrumentalSizeBytes,
           });
         } finally {
           clearTimeout(timer);
         }
       } catch (err) {
         res.status(500).json({
-          error: err instanceof Error ? err.message : '调用外部音源分离服务失败',
+          error: sanitizeErrorMessage(err) || '调用外部音源分离服务失败',
         });
       }
     }
   );
 
-  // JSON body parser for all other /api/ai/* routes (supports up to 18mb for inline audio clip analysis)
-  router.use(express.json({ limit: '18mb' }));
+  // JSON body parser for all other /api/ai/* routes (supports up to 36mb for downsampled MV audio + keyframe analysis)
+  router.use(express.json({ limit: '36mb' }));
 
   // 1. Provider & Key Management
   router.get('/providers', async (_req, res) => {
     try {
       const data = await listPublicProviders();
-      const hasBuiltinGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+      const builtinKey = getBuiltinGeminiApiKey();
       res.json({
         ...data,
-        builtinGeminiAvailable: hasBuiltinGemini,
-        builtinGeminiModels: hasBuiltinGemini ? BUILTIN_GEMINI_MODEL_IDS : [],
+        builtinGeminiAvailable: Boolean(builtinKey),
+        builtinGeminiModels: BUILTIN_GEMINI_MODEL_IDS,
+        builtinGeminiReason: builtinKey ? null : getBuiltinGeminiMissingReason(),
         securityMode: 'backend-encrypted-proxy',
       });
     } catch (err) {
@@ -250,7 +494,9 @@ export function createAiRouter(): Router {
 
   router.post('/providers/:id/test', async (req, res) => {
     try {
-      const result = await testProviderConnection(req.params.id);
+      const modelOverride =
+        typeof req.body?.model === 'string' ? req.body.model : undefined;
+      const result = await testProviderConnection(req.params.id, modelOverride);
       if (req.params.id === BUILTIN_GEMINI_PROVIDER_ID) {
         const v = buildVirtualBuiltinGeminiProvider();
         const list = await listPublicProviders();
@@ -289,6 +535,55 @@ export function createAiRouter(): Router {
     }
   });
 
+  router.post('/builtin-model', async (req, res) => {
+    try {
+      const model = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+      if (!model || model.length > 120) {
+        res.status(400).json({ error: '无效的内置模型标识' });
+        return;
+      }
+      const saved = await setBuiltinPreferredModel(model);
+      res.json({ ok: true, builtinPreferredModel: saved });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '保存内置首选模型失败',
+      });
+    }
+  });
+
+  router.post('/vault-export', async (req, res) => {
+    try {
+      const passphrase =
+        typeof req.body?.passphrase === 'string' ? req.body.passphrase : undefined;
+      const pkg = await exportAiVaultPackage(passphrase);
+      res.json(pkg);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '打包导出 AI 智能中心数据失败',
+      });
+    }
+  });
+
+  router.post('/vault-import', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const pkg = body.package;
+      if (!pkg || typeof pkg !== 'object') {
+        res.status(400).json({ error: '请提供有效的 AI 智能中心数据包' });
+        return;
+      }
+      const passphrase =
+        typeof body.passphrase === 'string' ? body.passphrase : undefined;
+      const mode = body.mode === 'replace' ? 'replace' : 'merge';
+      const result = await importAiVaultPackage({ pkg, passphrase, mode });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '导入 AI 智能中心数据包失败',
+      });
+    }
+  });
+
   // 2. Independent Stem Separation Service Management
   router.get('/stem-services', async (_req, res) => {
     const data = await listPublicStemServices();
@@ -298,13 +593,72 @@ export function createAiRouter(): Router {
   router.post('/stem-services', async (req, res) => {
     try {
       const body = req.body || {};
+      const kind = body.kind || 'remote-demucs-http';
+      const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+
+      if (kind === 'remote-demucs-http' && rawBaseUrl) {
+        const urlCheck = await validateExternalHttpUrlAsync(rawBaseUrl);
+        if (!urlCheck.ok) {
+          res.status(400).json({ error: urlCheck.error });
+          return;
+        }
+      }
+
+      if (typeof body.extraParamsJson === 'string' && body.extraParamsJson.trim()) {
+        try {
+          const parsed = JSON.parse(body.extraParamsJson);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            res.status(400).json({ error: '附加请求参数必须是 JSON 对象格式' });
+            return;
+          }
+        } catch {
+          res.status(400).json({ error: '附加请求参数 JSON 语法无效' });
+          return;
+        }
+      }
+
+      if (typeof body.customHeadersJson === 'string' && body.customHeadersJson.trim()) {
+        try {
+          const parsed = JSON.parse(body.customHeadersJson);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            res.status(400).json({ error: '自定义请求头必须是 JSON 对象格式' });
+            return;
+          }
+        } catch {
+          res.status(400).json({ error: '自定义请求头 JSON 语法无效' });
+          return;
+        }
+      }
+
       const result = await upsertStemService({
         id: typeof body.id === 'string' ? body.id : undefined,
         name: typeof body.name === 'string' ? body.name : '音源分离服务',
-        kind: body.kind || 'remote-demucs-http',
-        baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : '',
+        kind,
+        baseUrl: rawBaseUrl,
         endpointPath:
           typeof body.endpointPath === 'string' ? body.endpointPath : '/separate',
+        aiProviderId:
+          typeof body.aiProviderId === 'string' ? body.aiProviderId : undefined,
+        qualityPreset:
+          body.qualityPreset === 'balanced' ||
+          body.qualityPreset === 'ultra-clean' ||
+          body.qualityPreset === 'preserve-harmony'
+            ? body.qualityPreset
+            : undefined,
+        requestFormat:
+          body.requestFormat === 'json-base64' ? 'json-base64' : 'multipart',
+        fileFieldName:
+          typeof body.fileFieldName === 'string' ? body.fileFieldName : undefined,
+        authHeaderName:
+          typeof body.authHeaderName === 'string' ? body.authHeaderName : undefined,
+        authPrefix:
+          typeof body.authPrefix === 'string' ? body.authPrefix : undefined,
+        customHeadersJson:
+          typeof body.customHeadersJson === 'string'
+            ? body.customHeadersJson
+            : undefined,
+        extraParamsJson:
+          typeof body.extraParamsJson === 'string' ? body.extraParamsJson : undefined,
         apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
         clearKey: Boolean(body.clearKey),
         enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
@@ -314,7 +668,7 @@ export function createAiRouter(): Router {
       res.json(result);
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : '保存音源分离服务失败',
+        error: sanitizeErrorMessage(err) || '保存音源分离服务失败',
       });
     }
   });
@@ -335,19 +689,19 @@ export function createAiRouter(): Router {
   router.delete('/stem-services/:id', async (req, res) => {
     const ok = await deleteStemService(req.params.id);
     if (!ok) {
-      res.status(400).json({ error: '无法删除内置分离服务或服务不存在' });
+      res.status(400).json({ error: '无法删除系统内置分离服务或服务不存在' });
       return;
     }
     res.json({ ok: true });
   });
 
   router.post('/stem-services/:id/test', async (req, res) => {
-    const list = await listPublicStemServices();
-    const target = list.services.find((s) => s.id === req.params.id);
-    if (!target) {
+    const targetWithKey = await getStemServiceWithKeyById(req.params.id);
+    if (!targetWithKey) {
       res.status(404).json({ ok: false, error: '未找到指定音源分离服务' });
       return;
     }
+    const target = targetWithKey.service;
     if (target.kind === 'builtin-mdx') {
       const updated = await recordStemServiceProbeResult(target.id, {
         status: 'connected',
@@ -359,20 +713,69 @@ export function createAiRouter(): Router {
       });
       return;
     }
+
+    if (target.kind === 'custom-ai-hybrid') {
+      const resolved = await resolveEffectiveProviderWithKey(target.aiProviderId);
+      if (!resolved.ok) {
+        const updated = await recordStemServiceProbeResult(target.id, {
+          status: 'error',
+          error: resolved.error,
+        });
+        res.json({ ok: false, error: resolved.error, service: updated });
+        return;
+      }
+      const probe = await testProviderConnection(resolved.provider.id);
+      if (!probe.ok) {
+        const errMsg = `关联的自定义 AI「${resolved.provider.name}」检测未通过：${
+          probe.error || '连接失败'
+        }`;
+        const updated = await recordStemServiceProbeResult(target.id, {
+          status: 'error',
+          error: errMsg,
+        });
+        res.json({ ok: false, error: errMsg, service: updated });
+        return;
+      }
+      const updated = await recordStemServiceProbeResult(target.id, {
+        status: 'connected',
+      });
+      res.json({
+        ok: true,
+        message: `协同引擎就绪：${resolved.provider.name} (${probe.latencyMs}ms) + UVR MDX-Net`,
+        service: updated,
+      });
+      return;
+    }
+
     if (!target.baseUrl) {
       const updated = await recordStemServiceProbeResult(target.id, {
         status: 'error',
-        error: '请先填写外部 Demucs / Spleeter 服务的 Base URL',
+        error: '请先填写外部 / 自定义分离服务的 Base URL',
       });
       res.json({ ok: false, error: updated?.lastError, service: updated });
+      return;
+    }
+
+    const urlCheck = await validateExternalHttpUrlAsync(target.baseUrl);
+    if (!urlCheck.ok) {
+      const updated = await recordStemServiceProbeResult(target.id, {
+        status: 'error',
+        error: urlCheck.error,
+      });
+      res.json({ ok: false, error: urlCheck.error, service: updated });
       return;
     }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
-      const probeUrl = target.baseUrl.replace(/\/+$/, '');
-      const resp = await fetch(probeUrl, { method: 'GET', signal: controller.signal });
+      const probeUrl = urlCheck.url.toString().replace(/\/+$/, '');
+      const probeHeaders = buildStemRemoteHeaders(target, targetWithKey.apiKey);
+      const resp = await fetch(probeUrl, {
+        method: 'GET',
+        headers: probeHeaders,
+        signal: controller.signal,
+      });
       if (resp.status >= 500) {
         throw new Error(`服务响应异常 (HTTP ${resp.status})`);
       }
@@ -385,7 +788,7 @@ export function createAiRouter(): Router {
         service: updated,
       });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : '无法连接外部音源分离服务';
+      const errMsg = sanitizeErrorMessage(err) || '无法连接外部音源分离服务';
       const updated = await recordStemServiceProbeResult(target.id, {
         status: 'error',
         error: errMsg,
@@ -822,7 +1225,9 @@ Return strictly valid JSON in Simplified Chinese:
         activeStem &&
           activeStem.enabled &&
           activeStem.kind !== 'none' &&
-          (activeStem.kind === 'builtin-mdx' || Boolean(activeStem.baseUrl))
+          (activeStem.kind === 'builtin-mdx' ||
+            activeStem.kind === 'custom-ai-hybrid' ||
+            Boolean(activeStem.baseUrl))
       );
 
       if (!resolved.ok) {
@@ -1050,9 +1455,13 @@ Return strictly valid JSON matching:
           expectJson: true,
           imageFrames: sanitizeFrames.length > 0 ? sanitizeFrames : undefined,
         });
-      } else if (process.env.GEMINI_API_KEY) {
+      } else {
+        const builtinKey = getBuiltinGeminiApiKey();
+        if (!builtinKey) {
+          throw new Error(getBuiltinGeminiMissingReason());
+        }
         const ai = new GoogleGenAI({
-          apiKey: process.env.GEMINI_API_KEY,
+          apiKey: builtinKey,
           httpOptions: {
             headers: {
               'User-Agent': 'aistudio-build',
@@ -1269,12 +1678,6 @@ Return strictly valid JSON matching:
           modelUsed = rawTier ? `${baseModel} (${rawTier.toUpperCase()})` : baseModel;
           rawText = await callSingleBuiltinGemini(baseModel, thinkingLevel);
         }
-      } else {
-        res.status(400).json({
-          error:
-            '尚未配置可用的 AI 服务商。建议切换为「本地全曲声纹对比引擎」（免 API 密钥），或前往「AI 智能中心 → API 服务管理」配置 DeepSeek / Gemini。',
-        });
-        return;
       }
 
       const parsed = extractJsonFromLlmText<{
@@ -1402,7 +1805,606 @@ Return strictly valid JSON matching:
       });
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'AI 分析 MV 剧场分段失败',
+        error: sanitizeErrorMessage(err) || 'AI 分析 MV 剧场分段失败',
+      });
+    }
+  });
+
+  // 8. AI Audio-First MV-to-Lyrics Automatic Alignment (listens to MV audio + vocal phrases, optional frames)
+  router.post('/tasks/mv-lyrics-align', async (req, res) => {
+    try {
+      const {
+        providerId,
+        model,
+        trackTitle = '',
+        artistName = '',
+        mvTitle = '',
+        mvDurationSec = 0,
+        songDurationSec = 0,
+        lyricsLines = [],
+        audioBase64,
+        audioMimeType,
+        frames = [],
+        mvVocalPhrases = [],
+        mvEnergyTimeline = [],
+        songEnergyTimeline = [],
+        mvSilenceSegments = [],
+        alignmentHint = null,
+      } = req.body || {};
+
+      const safeMvDur = Math.max(0, Number(mvDurationSec) || 0);
+      const safeSongDur = Math.max(0, Number(songDurationSec) || safeMvDur);
+
+      if (safeMvDur <= 0) {
+        res.status(400).json({ error: '请先选择并等待 MV 视频元数据加载完成' });
+        return;
+      }
+
+      if (!Array.isArray(lyricsLines) || lyricsLines.length === 0) {
+        res.status(400).json({ error: '请先为该歌曲选择或输入歌词内容' });
+        return;
+      }
+
+      interface InputLyricItem {
+        index: number;
+        text: string;
+        translation?: string;
+        originalTimeSec?: number | null;
+        hasStanzaGapBefore?: boolean;
+        singUnits?: number;
+      }
+
+      const cleanLines: InputLyricItem[] = lyricsLines
+        .slice(0, 320)
+        .map((item: Record<string, unknown>, idx: number) => ({
+          index: typeof item?.index === 'number' ? item.index : idx,
+          text: String(item?.text ?? '').trim(),
+          translation:
+            typeof item?.translation === 'string' && item.translation.trim()
+              ? item.translation.trim()
+              : undefined,
+          originalTimeSec:
+            typeof item?.originalTimeSec === 'number' &&
+            Number.isFinite(item.originalTimeSec) &&
+            item.originalTimeSec >= 0
+              ? Number(item.originalTimeSec.toFixed(2))
+              : null,
+          hasStanzaGapBefore: Boolean(item?.hasStanzaGapBefore),
+          singUnits:
+            typeof item?.singUnits === 'number' && Number.isFinite(item.singUnits)
+              ? Math.max(1, Math.round(item.singUnits))
+              : undefined,
+        }))
+        .filter((l) => l.text.length > 0);
+
+      if (cleanLines.length === 0) {
+        res.status(400).json({ error: '未检测到有效的可对齐歌词行' });
+        return;
+      }
+
+      const resolved = await resolveEffectiveProviderWithKey(
+        typeof providerId === 'string' && providerId.trim() ? providerId : undefined
+      );
+      if (!resolved.ok) {
+        res.status(400).json({
+          error: `${resolved.error}（若不想配置 API Key，可直接切换回「内置听音 AI（免 API）」使用本地声音对轨）`,
+        });
+        return;
+      }
+
+      const { provider, apiKey } = resolved;
+      const effectiveModel =
+        (typeof model === 'string' && model.trim()) ||
+        provider.model ||
+        'gemini-4-hydrogen';
+      const caps = inferModelCapabilities(provider.kind, effectiveModel);
+
+      const sanitizeFrames: {
+        timestampSec: number;
+        label: string;
+        mimeType: string;
+        base64Data: string;
+      }[] = Array.isArray(frames)
+        ? frames
+            .slice(0, 24)
+            .filter(
+              (
+                f
+              ): f is {
+                timestampSec: number;
+                base64Data: string;
+                mimeType?: string;
+              } =>
+                Boolean(
+                  f &&
+                    typeof f.base64Data === 'string' &&
+                    f.base64Data.length > 20
+                )
+            )
+            .map((f) => {
+              const t = Math.max(0, Math.min(safeMvDur, Number(f.timestampSec) || 0));
+              return {
+                timestampSec: Number(t.toFixed(1)),
+                label: `[可选辅助 MV 画面 · t=${t.toFixed(1)}s]`,
+                mimeType:
+                  typeof f.mimeType === 'string' && f.mimeType.startsWith('image/')
+                    ? f.mimeType
+                    : 'image/jpeg',
+                base64Data: f.base64Data,
+              };
+            })
+        : [];
+
+      const hasAudioPayload = Boolean(
+        typeof audioBase64 === 'string' &&
+          audioBase64.length > 100 &&
+          typeof audioMimeType === 'string' &&
+          audioMimeType.startsWith('audio/')
+      );
+
+      const usingAudio = Boolean(
+        hasAudioPayload && (provider.kind === 'gemini' || caps.audioInputAnalysis)
+      );
+      const usingVision = Boolean(
+        sanitizeFrames.length > 0 &&
+          (provider.kind === 'gemini' ||
+            /gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-5|o3|o4|vision|vl|glm-4v|pixtral|llava|internvl|doubao|omni|multimodal|claude-3|claude-4|claude-sonnet|claude-opus|gemini/i.test(
+              effectiveModel
+            ))
+      );
+
+      const systemInstruction = `You are LUMINA MUSIC's Audio-First MV-to-Lyrics Synchronization Director.
+Your PRIMARY mission: LISTEN carefully to the MV audio track (when attached) and inspect the extracted "mvVocalPhrases" (isolated center singing segments with [startSec, endSec, onsetSec, vocalStrength]) + "mvEnergyTimeline" + "mvSilenceSegments" to align EVERY SINGLE lyric line to the exact timestamp when the singer actually sings it in the MV audio!
+(If optional video keyframes are attached, use them strictly as secondary confirmation for intros/outros/on-screen captions — NEVER override clear vocal audio entrances.)
+
+CRITICAL RULES:
+1. Return an entry in "lines" for EVERY input lyric index from 0 to ${cleanLines.length - 1} in ascending chronological order. Do NOT skip, merge, or drop any line index.
+2. Listen/match against singing physics:
+   - Use "singUnits" (approximate syllable count per line) and "hasStanzaGapBefore" (instrumental interlude/verse break indicator) alongside "mvVocalPhrases" onsetSec and breath pauses.
+   - Instrumental intros, spoken prologues, guitar solos, and silent breaks must NEVER have lyrics crowded into them.
+3. For each line i:
+   - "mvTimeSec": exact timestamp (in seconds, within [0, ${safeMvDur.toFixed(2)}]) in the MV audio where the vocalist begins singing line i.
+   - "songTimeSec": exact timestamp (in seconds, within [0, ${safeSongDur.toFixed(2)}]) on the standalone song audio timeline (subtracting MV pre-song intro duration and any non-singing mid-MV break durations).
+   - "confidence": "high" | "medium" | "low".
+   - "cue": short Simplified Chinese note (<= 24 chars) describing the vocal/sound cue (e.g. "听辨人声清唱起音", "换气停顿后主歌切入", "副歌人声能量爆发", "间奏结束后起唱").
+4. Also determine MV structural boundaries from the audio:
+   - "introEndSec": MV timestamp (s) where the actual song audio 0:00 starts (0 if music begins immediately, or >0 if MV has cinematic/dialogue prologue).
+   - "outroStartSec": MV timestamp (s) where main song singing ends and credits/epilogue begin (default near ${Math.min(safeMvDur, safeSongDur).toFixed(2)} if no outro).
+   - "mvHasSingingAudio": boolean whether the MV contains audible singing matching the song.
+   - "summary": concise Simplified Chinese summary explaining how you listened to the MV vocal track/phrases and matched each section to the lyrics.
+5. Ensure strictly monotonic non-decreasing timestamps (line i+1 >= line i) and realistic singing pacing. Never invent timestamps outside [0, ${safeMvDur.toFixed(2)}].`;
+
+      const compactLinesForPrompt = cleanLines.map((l) => ({
+        i: l.index,
+        lyric: l.text,
+        ...(l.translation ? { trans: l.translation } : {}),
+        ...(l.singUnits ? { singUnits: l.singUnits } : {}),
+        ...(l.hasStanzaGapBefore ? { stanzaGapBefore: true } : {}),
+        ...(l.originalTimeSec !== null ? { refTimeSec: l.originalTimeSec } : {}),
+      }));
+
+      const userPrompt = JSON.stringify({
+        trackTitle,
+        artistName,
+        mvTitle,
+        mvDurationSec: Number(safeMvDur.toFixed(2)),
+        songDurationSec: Number(safeSongDur.toFixed(2)),
+        hasAudioInput: usingAudio,
+        attachedKeyframeCount: sanitizeFrames.length,
+        alignmentHint,
+        mvVocalPhrases: Array.isArray(mvVocalPhrases)
+          ? mvVocalPhrases.slice(0, 90)
+          : [],
+        mvSilenceSegments: Array.isArray(mvSilenceSegments)
+          ? mvSilenceSegments.slice(0, 14)
+          : [],
+        mvEnergyTimeline: Array.isArray(mvEnergyTimeline)
+          ? mvEnergyTimeline.slice(0, 100)
+          : [],
+        songEnergyTimeline: Array.isArray(songEnergyTimeline)
+          ? songEnergyTimeline.slice(0, 80)
+          : [],
+        totalLyricLines: cleanLines.length,
+        lyricsLines: compactLinesForPrompt,
+      });
+
+      let rawText = '';
+      let modelUsed = effectiveModel;
+      const providerName = provider.name;
+
+      if (provider.kind === 'gemini') {
+        if (!apiKey) {
+          throw new Error(
+            provider.id === BUILTIN_GEMINI_PROVIDER_ID
+              ? getBuiltinGeminiMissingReason()
+              : `服务商「${provider.name}」尚未配置 API Key`
+          );
+        }
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: {
+            headers: {
+              'User-Agent': 'aistudio-build',
+            },
+          },
+        });
+
+        const parts: Array<
+          { text: string } | { inlineData: { mimeType: string; data: string } }
+        > = [];
+
+        if (usingAudio && audioBase64 && audioMimeType) {
+          parts.push({
+            text: '[核心依据 · 请仔细听辨以下完整 MV 音轨中的人声歌唱声、咬字起音、换气停顿、间奏与片头片尾静音，并对照 mvVocalPhrases 精准标定每一句歌词的开口秒数]',
+          });
+          parts.push({
+            inlineData: {
+              mimeType: String(audioMimeType),
+              data: String(audioBase64),
+            },
+          });
+        }
+
+        if (sanitizeFrames.length > 0) {
+          parts.push({
+            text: '[辅助参考 · 可选 MV 画面截帧，仅用于辅助确认片头片尾或画面字幕，请以人声声音为准]',
+          });
+          for (const frame of sanitizeFrames) {
+            parts.push({ text: frame.label });
+            parts.push({
+              inlineData: {
+                mimeType: frame.mimeType,
+                data: frame.base64Data,
+              },
+            });
+          }
+        }
+
+        parts.push({ text: userPrompt });
+
+        const alignResponseSchema = {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            mvHasSingingAudio: { type: Type.BOOLEAN },
+            introEndSec: { type: Type.NUMBER },
+            outroStartSec: { type: Type.NUMBER },
+            lines: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  index: { type: Type.INTEGER },
+                  mvTimeSec: { type: Type.NUMBER },
+                  songTimeSec: { type: Type.NUMBER },
+                  confidence: { type: Type.STRING },
+                  cue: { type: Type.STRING },
+                },
+                required: ['index', 'mvTimeSec', 'songTimeSec', 'confidence', 'cue'],
+              },
+            },
+          },
+          required: ['summary', 'mvHasSingingAudio', 'introEndSec', 'outroStartSec', 'lines'],
+        };
+
+        const parsedSpec = parseGeminiModelSpec(effectiveModel);
+        const resolvedBaseModel = parsedSpec.baseModel;
+        modelUsed = resolvedBaseModel;
+        const response = await ai.models.generateContent({
+          model: resolvedBaseModel,
+          contents: { parts },
+          config: {
+            systemInstruction,
+            ...(parsedSpec.thinkingLevel
+              ? { thinkingConfig: { thinkingLevel: parsedSpec.thinkingLevel } }
+              : {}),
+            responseMimeType: 'application/json',
+            responseSchema: alignResponseSchema,
+          },
+        });
+
+        rawText = (response.text ?? '').trim();
+        if (!rawText) {
+          throw new Error('Gemini 未返回歌词对齐结果');
+        }
+      } else {
+        rawText = await callProviderTextCompletion({
+          provider,
+          apiKey,
+          modelOverride: effectiveModel,
+          systemInstruction,
+          userPrompt,
+          expectJson: true,
+          imageFrames: usingVision
+            ? sanitizeFrames.map((f) => ({
+                label: f.label,
+                mimeType: f.mimeType,
+                base64Data: f.base64Data,
+              }))
+            : undefined,
+        });
+      }
+
+      const parsed = extractJsonFromLlmText<{
+        summary?: string;
+        mvHasSingingAudio?: boolean;
+        introEndSec?: number;
+        outroStartSec?: number;
+        lines?: Array<{
+          index?: number;
+          mvTimeSec?: number;
+          songTimeSec?: number;
+          confidence?: string;
+          cue?: string;
+        }>;
+      }>(rawText);
+
+      const introEndSec = Number(
+        Math.max(0, Math.min(safeMvDur * 0.6, Number(parsed.introEndSec) || 0)).toFixed(2)
+      );
+      const rawOutro = Number(parsed.outroStartSec);
+      const outroStartSec = Number(
+        Math.max(
+          introEndSec,
+          Math.min(
+            safeMvDur,
+            Number.isFinite(rawOutro) && rawOutro > 0 ? rawOutro : safeMvDur
+          )
+        ).toFixed(2)
+      );
+
+      const aiMap = new Map<
+        number,
+        {
+          mvTimeSec: number;
+          songTimeSec: number;
+          confidence: 'high' | 'medium' | 'low';
+          cue: string;
+        }
+      >();
+
+      if (Array.isArray(parsed.lines)) {
+        for (const item of parsed.lines) {
+          const idx = Number(item?.index);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= cleanLines.length) continue;
+          const rawMvT = Number(item?.mvTimeSec);
+          const rawSongT = Number(item?.songTimeSec);
+          const mvTimeSec = Number.isFinite(rawMvT)
+            ? Math.max(0, Math.min(safeMvDur, rawMvT))
+            : Math.max(0, Math.min(safeMvDur, (Number.isFinite(rawSongT) ? rawSongT : 0) + introEndSec));
+          const songTimeSec = Number.isFinite(rawSongT)
+            ? Math.max(0, Math.min(safeSongDur, rawSongT))
+            : Math.max(0, Math.min(safeSongDur, mvTimeSec - introEndSec));
+          const conf: 'high' | 'medium' | 'low' =
+            item?.confidence === 'high' ||
+            item?.confidence === 'medium' ||
+            item?.confidence === 'low'
+              ? item.confidence
+              : 'medium';
+          aiMap.set(idx, {
+            mvTimeSec,
+            songTimeSec,
+            confidence: conf,
+            cue:
+              typeof item?.cue === 'string' && item.cue.trim()
+                ? item.cue.trim()
+                : 'AI 音画自动匹配',
+          });
+        }
+      }
+
+      // Fill any missing indices cleanly by linear interpolation & enforce monotonic non-decreasing timestamps
+      const totalN = cleanLines.length;
+      const alignedLines = cleanLines.map((line, i) => {
+        const hit = aiMap.get(line.index) || aiMap.get(i);
+        if (hit) {
+          return {
+            index: i,
+            text: line.text,
+            translation: line.translation,
+            mvTimeSec: hit.mvTimeSec,
+            songTimeSec: hit.songTimeSec,
+            confidence: hit.confidence,
+            cue: hit.cue,
+          };
+        }
+        // Fallback linear ratio if model missed an index
+        const ratio = totalN > 1 ? i / totalN : 0;
+        const estSong = Math.max(0, Math.min(safeSongDur - 1, ratio * safeSongDur * 0.92));
+        const estMv = Math.max(0, Math.min(safeMvDur - 1, introEndSec + estSong));
+        return {
+          index: i,
+          text: line.text,
+          translation: line.translation,
+          mvTimeSec: estMv,
+          songTimeSec: estSong,
+          confidence: 'low' as const,
+          cue: '邻近句插值补全',
+        };
+      });
+
+      for (let i = 0; i < alignedLines.length; i++) {
+        if (i > 0) {
+          if (alignedLines[i].mvTimeSec < alignedLines[i - 1].mvTimeSec + 0.08) {
+            alignedLines[i].mvTimeSec = Math.min(
+              safeMvDur,
+              alignedLines[i - 1].mvTimeSec + 0.25
+            );
+          }
+          if (alignedLines[i].songTimeSec < alignedLines[i - 1].songTimeSec + 0.08) {
+            alignedLines[i].songTimeSec = Math.min(
+              safeSongDur,
+              alignedLines[i - 1].songTimeSec + 0.25
+            );
+          }
+        }
+        alignedLines[i].mvTimeSec = Number(alignedLines[i].mvTimeSec.toFixed(2));
+        alignedLines[i].songTimeSec = Number(alignedLines[i].songTimeSec.toFixed(2));
+      }
+
+      const formatLrcTag = (sec: number): string => {
+        const clamped = Math.max(0, sec);
+        const mins = Math.floor(clamped / 60);
+        const rem = clamped - mins * 60;
+        const secs = Math.floor(rem);
+        const cs = Math.min(99, Math.round((rem - secs) * 100));
+        return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}]`;
+      };
+
+      const buildLrcText = (mode: 'song' | 'mv') =>
+        alignedLines
+          .map((l) => {
+            const tag = formatLrcTag(mode === 'mv' ? l.mvTimeSec : l.songTimeSec);
+            return l.translation ? `${tag}${l.text}\n${tag}${l.translation}` : `${tag}${l.text}`;
+          })
+          .join('\n');
+
+      res.json({
+        providerName,
+        modelUsed,
+        providerKind: provider.kind,
+        usedAudioInput: usingAudio,
+        usedVisualFrames: usingVision,
+        framesAnalyzedCount: usingVision ? sanitizeFrames.length : 0,
+        mvHasSingingAudio:
+          typeof parsed.mvHasSingingAudio === 'boolean'
+            ? parsed.mvHasSingingAudio
+            : hasAudioPayload,
+        introEndSec,
+        outroStartSec,
+        summary:
+          parsed.summary ||
+          `已由 ${providerName}（${modelUsed}）完成 MV 歌词时间轴自动对轨（共 ${alignedLines.length} 行）。`,
+        lines: alignedLines,
+        alignedLrcForSong: buildLrcText('song'),
+        alignedLrcForMv: buildLrcText('mv'),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeErrorMessage(err) || 'AI 看 MV 对齐歌词失败',
+      });
+    }
+  });
+
+  // 9. Custom AI Acoustic-Guided Stem Separation Strategist
+  router.post('/tasks/stem-separation-plan', async (req, res) => {
+    try {
+      const {
+        providerId,
+        model,
+        qualityPreset = 'balanced',
+        trackInfo,
+        acousticMetrics,
+        audioBase64,
+        audioMimeType,
+      } = req.body || {};
+
+      const resolved = await resolveEffectiveProviderWithKey(
+        typeof providerId === 'string' && providerId.trim() ? providerId : undefined
+      );
+      if (!resolved.ok) {
+        res.status(400).json({ error: resolved.error });
+        return;
+      }
+
+      const { provider, apiKey } = resolved;
+      const effectiveModel = (typeof model === 'string' && model.trim()) || provider.model;
+      const caps = inferModelCapabilities(provider.kind, effectiveModel);
+      const usingRealAudio = Boolean(
+        caps.audioInputAnalysis &&
+          typeof audioBase64 === 'string' &&
+          audioBase64.length > 100 &&
+          typeof audioMimeType === 'string' &&
+          audioMimeType.startsWith('audio/')
+      );
+
+      const safePreset =
+        qualityPreset === 'ultra-clean' ||
+        qualityPreset === 'preserve-harmony' ||
+        qualityPreset === 'balanced'
+          ? qualityPreset
+          : 'balanced';
+
+      const systemInstruction = `You are LUMINA MUSIC's Senior Acoustic Source-Separation Strategist.
+Your role is to analyze a song's acoustic telemetry (stereo width, sub-bass ratio, mid-vocal band ratio, high-frequency air/hi-hat energy, dynamic crest factor, RMS/peak levels), metadata/lyrics, and optional audio sample to compute optimal post-separation spectral refinement parameters for the neural MDX-Net (Kim_Vocal_2) vocal/instrumental splitter.
+
+Target quality preference requested by user: "${safePreset}".
+Parameter guidelines & safe ranges:
+- subBassCutoffHz (35..140 Hz): Zero-phase Butterworth high-pass cutoff on the Vocal stem (excess low bass returns cleanly to Instrumental via Mix - Vocal conservation). Heavy bass/EDM/rap needs ~82-105Hz; intimate acoustic/ballads need ~58-75Hz.
+- bleedSuppression (0.05..0.85): Soft spectral bleed gate during instrumental/quiet gaps. Higher for dense rock/EDM ("ultra-clean" 0.45-0.70); gentler for duets/breathy vocals/harmony preservation ("preserve-harmony" 0.10-0.25).
+- centerVocalFocus (0.0..0.50): Subtle Mid/Side focus attenuating wide-panned accompaniment bleed when lead vocal is centered. Keep near 0.0-0.12 if stereo backing vocals/harmonies are desired; 0.22-0.38 for tight lead vocal isolation.
+- deEsserStrength (0.0..0.45): High-frequency (>5.5kHz) side/bleed attenuation to prevent hi-hat/cymbal sizzle leaking into vocal stem.
+- reverbTailKeep (0.35..0.98): Controls how gently the noise gate releases vocal reverb tails. Keep higher (0.82-0.96) for ballads/ambient; tighter (0.50-0.70) for dry acapella isolation.
+- reasoning: Concise Simplified Chinese explanation (<= 70 chars) stating why these parameters suit this specific track.
+
+Return strictly valid JSON:
+{
+  "qualityPreset": "${safePreset}",
+  "subBassCutoffHz": number,
+  "bleedSuppression": number,
+  "centerVocalFocus": number,
+  "deEsserStrength": number,
+  "reverbTailKeep": number,
+  "reasoning": string
+}`;
+
+      const raw = await callProviderTextCompletion({
+        provider,
+        apiKey,
+        modelOverride: effectiveModel,
+        systemInstruction,
+        userPrompt: JSON.stringify({
+          qualityPreset: safePreset,
+          hasAudioClip: usingRealAudio,
+          trackInfo: trackInfo || {},
+          acousticMetrics: acousticMetrics || {},
+        }),
+        expectJson: true,
+        audioInline: usingRealAudio
+          ? { mimeType: String(audioMimeType), base64Data: String(audioBase64) }
+          : undefined,
+      });
+
+      const parsed = extractJsonFromLlmText<Record<string, unknown>>(raw);
+      const clampVal = (v: unknown, min: number, max: number, fallback: number) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return fallback;
+        return Number(Math.max(min, Math.min(max, n)).toFixed(3));
+      };
+
+      const defaultSub =
+        safePreset === 'ultra-clean' ? 88 : safePreset === 'preserve-harmony' ? 62 : 78;
+      const defaultBleed =
+        safePreset === 'ultra-clean' ? 0.52 : safePreset === 'preserve-harmony' ? 0.14 : 0.28;
+      const defaultFocus =
+        safePreset === 'ultra-clean' ? 0.28 : safePreset === 'preserve-harmony' ? 0.02 : 0.12;
+      const defaultDeEss =
+        safePreset === 'ultra-clean' ? 0.22 : safePreset === 'preserve-harmony' ? 0.06 : 0.1;
+      const defaultReverb =
+        safePreset === 'ultra-clean' ? 0.65 : safePreset === 'preserve-harmony' ? 0.94 : 0.82;
+
+      const profile = {
+        qualityPreset: safePreset,
+        subBassCutoffHz: clampVal(parsed.subBassCutoffHz, 35, 140, defaultSub),
+        bleedSuppression: clampVal(parsed.bleedSuppression, 0.05, 0.85, defaultBleed),
+        centerVocalFocus: clampVal(parsed.centerVocalFocus, 0, 0.5, defaultFocus),
+        deEsserStrength: clampVal(parsed.deEsserStrength, 0, 0.45, defaultDeEss),
+        reverbTailKeep: clampVal(parsed.reverbTailKeep, 0.35, 0.98, defaultReverb),
+        reasoning:
+          typeof parsed.reasoning === 'string' && parsed.reasoning.trim()
+            ? parsed.reasoning.trim().slice(0, 180)
+            : `已由 ${provider.name} (${effectiveModel}) 根据曲目频谱与立体声特征生成声学优化方案`,
+      };
+
+      res.json({
+        providerName: provider.name,
+        modelUsed: effectiveModel,
+        usedAudioInput: usingRealAudio,
+        profile,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: sanitizeErrorMessage(err) || 'AI 声学分离策略规划失败',
       });
     }
   });

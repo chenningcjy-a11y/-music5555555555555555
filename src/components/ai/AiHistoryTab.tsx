@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { ExternalLink, History, RotateCcw, Trash2 } from 'lucide-react';
 import { useAi } from '../../context/AiContext';
+import { useConfirmDialog } from '../../context/ConfirmDialogContext';
 import { useMusic } from '../../context/MusicContext';
 import { useTaskCenter } from '../../context/TaskCenterContext';
 import { AiTaskRecord, AiTaskStatus } from '../../types/ai';
@@ -25,6 +26,7 @@ export const AiHistoryTab: React.FC<AiHistoryTabProps> = ({ onReplayTask }) => {
   const { setActivePage } = useMusic();
   const { taskHistory, clearTaskHistory } = useAi();
   const { setSelectedTaskId } = useTaskCenter();
+  const { confirmDanger } = useConfirmDialog();
   const [filter, setFilter] = useState<'all' | AiTaskStatus>('all');
 
   const filtered = useMemo(() => {
@@ -75,7 +77,17 @@ export const AiHistoryTab: React.FC<AiHistoryTabProps> = ({ onReplayTask }) => {
           {taskHistory.length > 0 && (
             <button
               type="button"
-              onClick={clearTaskHistory}
+              onClick={async () => {
+                const ok = await confirmDanger({
+                  title: '清空已结束任务记录',
+                  message: '确定要清空所有已完成、已取消或失败的 AI 任务历史记录吗？',
+                  detail: '正在运行或排队中的任务不会被删除；已导出到曲库或本地的成果不受影响。',
+                  confirmLabel: '确认清空记录',
+                  tone: 'warning',
+                });
+                if (!ok) return;
+                await clearTaskHistory();
+              }}
               className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/25 text-xs text-rose-200 flex items-center gap-1.5 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />

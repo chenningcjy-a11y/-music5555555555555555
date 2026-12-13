@@ -8,15 +8,25 @@ import {
   Clock,
   Database,
   Download,
+  Droplets,
   KeyRound,
+  Lock,
+  Maximize2,
+  Monitor,
   Palette,
   RefreshCw,
+  RotateCcw,
+  SkipForward,
+  Sparkles,
   Trash2,
   Type,
   Upload,
   Waves,
 } from 'lucide-react';
+import { StorageManagerPanel } from '../components/settings/StorageManagerPanel';
+import { LiquidGlassButton } from '../components/ui/LiquidGlassButton';
 import { useAi } from '../context/AiContext';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic } from '../context/MusicContext';
 import { useTaskCenter } from '../context/TaskCenterContext';
 import {
@@ -47,7 +57,11 @@ import {
   FontPresetId,
   ThemePresetId,
 } from '../types/music';
-import { formatFileSize } from '../utils/constants';
+import {
+  DEFAULT_PERSONALIZATION,
+  formatFileSize,
+  LYRIC_JUMP_STYLE_OPTIONS,
+} from '../utils/constants';
 
 const THEME_OPTIONS: {
   id: ThemePresetId;
@@ -136,6 +150,7 @@ export const SettingsPage: React.FC = () => {
     removePendingMvTimeline,
     resetLibrary,
     reloadAllLibraryData,
+    setActivePage,
     showToast,
   } = useMusic();
   const {
@@ -146,6 +161,7 @@ export const SettingsPage: React.FC = () => {
     refreshStemServices,
   } = useAi();
   const { reloadTasksFromStorage } = useTaskCenter();
+  const { confirmDanger } = useConfirmDialog();
 
   const [storageInfo, setStorageInfo] = useState<StorageEstimateInfo>({
     usageBytes: 0,
@@ -155,14 +171,18 @@ export const SettingsPage: React.FC = () => {
     persisted: false,
   });
   const [inventory, setInventory] = useState<BackupLocalInventory | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [openAccordions, setOpenAccordions] = useState<Record<string, boolean>>({});
+  const toggleAccordion = useCallback((key: string) => {
+    setOpenAccordions((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
   const [backupProgress, setBackupProgress] = useState<string | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [activeBackupPanel, setActiveBackupPanel] = useState<'none' | 'export' | 'import'>('none');
   const [exportOptions, setExportOptions] = useState<BackupSelectionOptions>({
     ...DEFAULT_BACKUP_EXPORT_OPTIONS,
   });
+  const [aiExportPassphrase, setAiExportPassphrase] = useState('');
   const [exportVolumeMode, setExportVolumeMode] = useState<ExportVolumeMode>('auto');
   const [readyVolumes, setReadyVolumes] = useState<
     Array<ExportedBackupVolume & { downloaded: boolean }>
@@ -172,7 +192,9 @@ export const SettingsPage: React.FC = () => {
     ...DEFAULT_BACKUP_EXPORT_OPTIONS,
   });
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
+  const [aiImportPassphrase, setAiImportPassphrase] = useState('');
   const [showPendingMvList, setShowPendingMvList] = useState(false);
+  const [lyricPreviewTick, setLyricPreviewTick] = useState(0);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const activeExportUrlsRef = useRef<string[]>([]);
 
@@ -312,9 +334,22 @@ export const SettingsPage: React.FC = () => {
           mode: effectiveMode,
           maxVolumeBytes: SAFE_BROWSER_VOLUME_BYTES,
           diskFileHandle: pickedHandle,
+          aiVaultPassphrase: exportOptions.includeAiData
+            ? aiExportPassphrase.trim() || undefined
+            : undefined,
         },
         (msg) => setBackupProgress(msg)
       );
+
+      setAiExportPassphrase('');
+
+      const aiSuffix = exportOptions.includeAiData
+        ? `、${result.manifest.aiProvidersCount} 项 AI 服务配置${
+            result.manifest.hasEncryptedAiKeys
+              ? `（含 ${result.manifest.aiEncryptedKeysCount ?? 0} 把加密密钥）`
+              : ''
+          }`
+        : '';
 
       if (result.usedFileSystemStream) {
         const msg = `已通过流式通道完整直写到本地文件（${formatFileSize(
@@ -323,7 +358,7 @@ export const SettingsPage: React.FC = () => {
           result.manifest.tracksAudioCount
         } 份音频）、${result.manifest.mvTimelinesCount} 条 MV 配置（含 ${
           result.manifest.mvVideosCount
-        } 个视频）、${result.manifest.stemsCount} 组分离音轨。`;
+        } 个视频）、${result.manifest.stemsCount} 组分离音轨${aiSuffix}。`;
         setBackupNotice(msg);
         showToast('单文件流式导出完成');
         return;
@@ -348,7 +383,7 @@ export const SettingsPage: React.FC = () => {
           result.manifest.mvTimelinesCount
         } 条 MV 配置（含 ${result.manifest.mvVideosCount} 个视频）、${
           result.manifest.stemsCount
-        } 组分离音轨。`;
+        } 组分离音轨${aiSuffix}。`;
         setBackupNotice(msg);
         showToast('数据已成功导出');
       } else {
@@ -404,6 +439,18 @@ export const SettingsPage: React.FC = () => {
       showToast('请至少勾选一项要导入的数据');
       return;
     }
+    if (importMode === 'replace') {
+      const ok = await confirmDanger({
+        title: '清空所选类别并写入备份',
+        message:
+          '您选择了「清空所选类别后写入」模式，当前本地已选类别中的旧数据将被彻底清空后再写入备份内容，确定继续吗？',
+        detail:
+          '如果希望保留现有曲库和设置并与备份包合并，请取消后改选「智能合并与覆盖同项 (推荐)」。',
+        confirmLabel: '确认清空并导入',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     setBackupBusy(true);
     setBackupNotice(null);
     setBackupProgress('正在零拷贝导入并自动保存...');
@@ -412,7 +459,12 @@ export const SettingsPage: React.FC = () => {
         inspectedBatch,
         importOptions,
         importMode,
-        (msg) => setBackupProgress(msg)
+        (msg) => setBackupProgress(msg),
+        {
+          aiVaultPassphrase: importOptions.includeAiData
+            ? aiImportPassphrase.trim() || undefined
+            : undefined,
+        }
       );
       await reloadAllLibraryData();
       await reloadTasksFromStorage();
@@ -467,8 +519,16 @@ export const SettingsPage: React.FC = () => {
           }`
         );
       }
-      if (summary.aiProvidersSynced > 0) {
-        parts.push(`${summary.aiProvidersSynced} 项 AI 服务配置`);
+      if (summary.aiProvidersSynced > 0 || summary.aiKeysRestored > 0) {
+        parts.push(
+          `${summary.aiProvidersSynced} 项 AI 服务配置${
+            summary.aiKeysRestored > 0
+              ? `（含 ${summary.aiKeysRestored} 把解密还原的 API 密钥）`
+              : summary.aiEncryptedKeysSkipped
+              ? '（未填解密密码，保留本机已有密钥）'
+              : ''
+          }`
+        );
       }
 
       const msg =
@@ -476,6 +536,7 @@ export const SettingsPage: React.FC = () => {
           ? `已自动保存并恢复：${parts.join('、')}。`
           : '所选数据类别在备份文件中均为空，已完成检查。';
       setBackupNotice(msg);
+      setAiImportPassphrase('');
       setInspectedBatch(null);
       setActiveBackupPanel('none');
       showToast('导入完成并已自动保存');
@@ -562,11 +623,60 @@ export const SettingsPage: React.FC = () => {
         </div>
       </section>
 
-      {/* Typography Presets */}
-      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-5">
-        <div className="flex items-center gap-2.5">
-          <Type className="w-5 h-5" style={{ color: activePalette.primary }} />
-          <h2 className="text-base font-semibold text-white">界面优美字体选择</h2>
+      {/* Typography Presets (Collapsible) */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleAccordion('font')}
+          aria-expanded={Boolean(openAccordions.font)}
+          className="w-full p-4 sm:px-6 sm:py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Type className="w-5 h-5 shrink-0" style={{ color: activePalette.primary }} />
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-white">界面优美字体选择</h2>
+              <p className="text-xs text-white/50 truncate mt-0.5">
+                {personalization.customGlobalFont?.label ||
+                  FONT_OPTIONS.find((f) => f.id === personalization.fontPreset)?.name ||
+                  '现代几何无衬线'}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-200 ${
+              openAccordions.font ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {openAccordions.font && (
+        <div className="px-5 pb-5 sm:px-6 sm:pb-6 pt-1 space-y-5 border-t border-white/8">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3">
+          <p className="text-xs text-white/55">选择内置字体组合，或前往左侧「字体搜索」加载全网字体</p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await confirmDanger({
+                  title: '还原字体为初始原样',
+                  message: '确定要将全局字体还原为系统初始默认字体吗？',
+                  confirmLabel: '确认还原原样',
+                  tone: 'warning',
+                });
+                if (!ok) return;
+                updatePersonalization({
+                  fontPreset: DEFAULT_PERSONALIZATION.fontPreset,
+                  customGlobalFont: null,
+                });
+                showToast('已还原为系统初始字体原样');
+              }}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-xs text-white/80 hover:text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>还原原样</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -602,14 +712,473 @@ export const SettingsPage: React.FC = () => {
             );
           })}
         </div>
+        </div>
+        )}
       </section>
 
-      {/* Theme & Color Sync */}
-      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-5">
-        <div className="flex items-center gap-2.5">
-          <Palette className="w-5 h-5" style={{ color: activePalette.primary }} />
-          <h2 className="text-base font-semibold text-white">主题与配色方案</h2>
+      {/* Lyric Jump Animation Style Selector (Collapsible) */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleAccordion('lyricJump')}
+          aria-expanded={Boolean(openAccordions.lyricJump)}
+          className="w-full p-4 sm:px-6 sm:py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Sparkles className="w-5 h-5 shrink-0" style={{ color: activePalette.primary }} />
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-white">歌词跳跃动效风格</h2>
+              <p className="text-xs text-white/50 truncate mt-0.5">
+                {LYRIC_JUMP_STYLE_OPTIONS.find(
+                  (o) => o.id === (personalization.lyricJumpStyle || 'silk')
+                )?.name || '丝滑流光'}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-200 ${
+              openAccordions.lyricJump ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {openAccordions.lyricJump && (
+        <div className="px-5 pb-5 sm:px-6 sm:pb-6 pt-3 space-y-5 border-t border-white/8">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <p className="text-xs text-white/55">选择歌词切换时的动态过渡效果</p>
+
+          <button
+            type="button"
+            onClick={() => setLyricPreviewTick((n) => n + 1)}
+            className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.14] border border-white/12 text-xs font-medium text-white/90 flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>重新演示跳跃</span>
+          </button>
         </div>
+
+        <p className="text-xs text-white/60 leading-relaxed">
+          切换不同歌词跳转与高亮时的动态效果，同步应用于播放器主页、歌词中心以及全屏三行歌词展示。
+        </p>
+
+        {/* Live Animated Preview Stage */}
+        <div className="rounded-2xl bg-black/35 border border-white/10 px-5 py-6 flex flex-col items-start justify-center gap-2 overflow-hidden min-h-[112px]">
+          <p className="text-xs text-white/38 transition-opacity">
+            晚风轻拂过寂静的海面
+          </p>
+          <p
+            key={`${personalization.lyricJumpStyle || 'silk'}-${lyricPreviewTick}`}
+            className={`font-display text-lg sm:text-xl font-semibold text-white origin-left lumina-lyric-jump-${
+              personalization.lyricJumpStyle || 'silk'
+            }-forward`}
+            style={{
+              textShadow: `0 0 24px ${activePalette.primary}aa, 0 2px 10px rgba(0,0,0,0.6)`,
+            }}
+          >
+            星光落入你眼底，化作流动的旋律
+          </p>
+          <p className="text-xs text-white/50">
+            在每一句跃动间感受呼吸与韵律
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+          {LYRIC_JUMP_STYLE_OPTIONS.map((opt) => {
+            const active = (personalization.lyricJumpStyle || 'silk') === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  updatePersonalization({ lyricJumpStyle: opt.id });
+                  setLyricPreviewTick((n) => n + 1);
+                  showToast(`已切换歌词跳跃风格：${opt.name}`);
+                }}
+                className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                  active
+                    ? 'bg-white/[0.13] border-white/35 shadow-lg'
+                    : 'bg-white/[0.03] border-white/10 hover:bg-white/[0.07]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="text-sm font-semibold text-white">{opt.name}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${
+                      active ? 'text-white' : 'bg-white/[0.08] text-white/60'
+                    }`}
+                    style={active ? { backgroundColor: `${activePalette.primary}55` } : undefined}
+                  >
+                    {opt.tag}
+                  </span>
+                </div>
+                <p className="text-xs text-white/58 leading-relaxed">{opt.desc}</p>
+              </button>
+            );
+          })}
+        </div>
+        </div>
+        )}
+      </section>
+
+      {/* Global MV Theater Skip Controls */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-4">
+        <div className="space-y-1">
+          <h2 className="text-base font-semibold text-white">全局 MV 剧场跳过设置</h2>
+          <p className="text-xs text-white/55">
+            可分别独立开启或关闭；开启后将对所有歌曲生效，不再播放对应的 MV 剧场片段
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          {[
+            {
+              key: 'mvSkipIntro' as const,
+              title: '跳过前瞻',
+              desc: '播放歌曲时直接跳过前瞻 MV，立即开始播放歌曲音频。',
+              enabled: Boolean(personalization.mvSkipIntro),
+              onLabel: '已开启全局跳过前瞻',
+              offLabel: '已恢复播放前瞻',
+            },
+            {
+              key: 'mvSkipMidBreak' as const,
+              title: '跳过中段',
+              desc: '歌曲播放途中自动跳过中间剧场片段，保持音乐连续不中断。',
+              enabled: Boolean(personalization.mvSkipMidBreak),
+              onLabel: '已开启全局跳过中段',
+              offLabel: '已恢复播放中段',
+            },
+            {
+              key: 'mvSkipOutro' as const,
+              title: '跳过后瞻',
+              desc: '歌曲播放完毕后直接切到下一首，不再播放结尾后瞻 MV。',
+              enabled: Boolean(personalization.mvSkipOutro),
+              onLabel: '已开启全局跳过后瞻',
+              offLabel: '已恢复播放后瞻',
+            },
+          ].map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="switch"
+              aria-checked={item.enabled}
+              onClick={() => {
+                const next = !item.enabled;
+                updatePersonalization({ [item.key]: next });
+                showToast(next ? item.onLabel : item.offLabel);
+              }}
+              className={`p-4 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+                item.enabled
+                  ? 'bg-white/[0.12] border-rose-400/45 shadow-lg'
+                  : 'bg-white/[0.03] border-white/10 hover:bg-white/[0.07]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm font-semibold text-white">{item.title}</span>
+                <span
+                  className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                    item.enabled ? 'bg-rose-500' : 'bg-white/20'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      item.enabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </span>
+              </div>
+              <p className="text-xs text-white/58 leading-relaxed">{item.desc}</p>
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={Boolean(personalization.mvShowOnMainPage)}
+          onClick={() => {
+            const next = !personalization.mvShowOnMainPage;
+            updatePersonalization({ mvShowOnMainPage: next });
+            showToast(
+              next
+                ? '已开启：在所有界面背景直接展示 MV'
+                : '已关闭全局 MV 画面展示（仅全屏时显示）'
+            );
+          }}
+          className={`w-full p-4 rounded-2xl border text-left transition-all cursor-pointer flex items-center justify-between gap-4 ${
+            personalization.mvShowOnMainPage
+              ? 'bg-white/[0.12] border-sky-400/45 shadow-lg'
+              : 'bg-white/[0.03] border-white/10 hover:bg-white/[0.07]'
+          }`}
+        >
+          <div className="space-y-1 min-w-0">
+            <p className="text-sm font-semibold text-white">在所有界面直接展示 MV 画面</p>
+            <p className="text-xs text-white/58 leading-relaxed">
+              开启后无需进入全屏，在播放器主页、歌单、搜歌、歌词、设置等任何界面都会播放 MV 背景；底层自动添加轻柔遮罩并完全穿透点击，不影响任何操作。
+            </p>
+          </div>
+          <span
+            className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+              personalization.mvShowOnMainPage ? 'bg-sky-500' : 'bg-white/20'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                personalization.mvShowOnMainPage ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </span>
+        </button>
+      </section>
+
+      {/* iOS 27 Liquid Glass Floating Button Customization & Live Preview (Collapsible) */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleAccordion('liquidGlass')}
+          aria-expanded={Boolean(openAccordions.liquidGlass)}
+          className="w-full p-4 sm:px-6 sm:py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Droplets className="w-5 h-5 shrink-0" style={{ color: activePalette.primary }} />
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-white">
+                iOS 27 液态玻璃按钮外观
+              </h2>
+              <p className="text-xs text-white/50 truncate mt-0.5">
+                {
+                  { crystal: '晶透高折射', frosted: '磨砂柔光', prism: '极光棱镜' }[
+                    personalization.liquidButtonTexture || 'crystal'
+                  ]
+                }{' '}
+                ·{' '}
+                {
+                  { cover: '跟随封面色', clear: '纯净银白', rose: '柔和玫瑰粉' }[
+                    personalization.liquidButtonTint || 'cover'
+                  ]
+                }{' '}
+                ·{' '}
+                {
+                  { jelly: '弹性果冻', subtle: '轻柔微光', static: '静态通透' }[
+                    personalization.liquidButtonMotion || 'jelly'
+                  ]
+                }
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-200 ${
+              openAccordions.liquidGlass ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {openAccordions.liquidGlass && (
+        <div className="px-5 pb-5 sm:px-6 sm:pb-6 pt-3 space-y-5 border-t border-white/8">
+        <p className="text-xs text-white/55">
+          应用于播放前瞻/中段/后段时的左上角跳过按钮，以及左下角的「全屏展示」与「浏览器全屏」按钮
+        </p>
+
+        {/* Interactive Luminous Live Preview Stage */}
+        <div
+          className="relative rounded-2xl border border-white/12 p-6 sm:p-8 flex flex-wrap items-center justify-center gap-4 overflow-hidden"
+          style={{
+            background: `radial-gradient(circle at 20% 25%, ${activePalette.primary}55 0%, transparent 52%), radial-gradient(circle at 80% 70%, ${activePalette.secondary}55 0%, transparent 55%), linear-gradient(135deg, #160918 0%, #0b1024 55%, #1d0c1c 100%)`,
+          }}
+        >
+          <LiquidGlassButton
+            size="lg"
+            texture={personalization.liquidButtonTexture || 'crystal'}
+            tint={personalization.liquidButtonTint || 'cover'}
+            motion={personalization.liquidButtonMotion || 'jelly'}
+          >
+            <SkipForward className="w-4 h-4 shrink-0" />
+            <span>跳过前瞻</span>
+          </LiquidGlassButton>
+
+          <LiquidGlassButton
+            size="md"
+            texture={personalization.liquidButtonTexture || 'crystal'}
+            tint={personalization.liquidButtonTint || 'cover'}
+            motion={personalization.liquidButtonMotion || 'jelly'}
+          >
+            <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+            <span>全屏展示</span>
+          </LiquidGlassButton>
+
+          <LiquidGlassButton
+            size="md"
+            texture={personalization.liquidButtonTexture || 'crystal'}
+            tint={personalization.liquidButtonTint || 'cover'}
+            motion={personalization.liquidButtonMotion || 'jelly'}
+            active
+          >
+            <Monitor className="w-3.5 h-3.5 shrink-0" />
+            <span>浏览器全屏</span>
+          </LiquidGlassButton>
+        </div>
+
+        {/* 1. Texture Selector */}
+        <div className="space-y-2.5">
+          <h3 className="text-xs font-medium text-white/70">质感方向</h3>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {[
+              {
+                id: 'crystal' as const,
+                title: '晶透高折射玻璃',
+                desc: '高通透光学镜片感，锐利高光边缘与细腻色散。',
+              },
+              {
+                id: 'frosted' as const,
+                title: '磨砂柔光玻璃',
+                desc: '柔和细腻雾面折射，明亮视频背景下文字更清晰。',
+              },
+              {
+                id: 'prism' as const,
+                title: '极光棱镜玻璃',
+                desc: '环绕虹膜色散光边与棱镜折射光泽，极具辨识度。',
+              },
+            ].map((opt) => {
+              const active = (personalization.liquidButtonTexture || 'crystal') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    updatePersonalization({ liquidButtonTexture: opt.id });
+                    showToast(`已切换液态玻璃质感：${opt.title}`);
+                  }}
+                  className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                    active
+                      ? 'bg-white/[0.13] border-white/35 shadow-lg'
+                      : 'bg-white/[0.03] border-white/10 hover:bg-white/[0.07]'
+                  }`}
+                >
+                  <div className="text-sm font-semibold text-white">{opt.title}</div>
+                  <p className="text-xs text-white/55 mt-1 leading-relaxed">{opt.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 2. Tint Selector */}
+        <div className="space-y-2.5">
+          <h3 className="text-xs font-medium text-white/70">底色与折射光晕</h3>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {[
+              {
+                id: 'cover' as const,
+                title: '跟随封面主色调',
+                desc: '自动汲取当前播放歌曲的专辑封面色进行动态染色。',
+              },
+              {
+                id: 'clear' as const,
+                title: '纯净无色透明玻璃',
+                desc: '接近原生 iOS 的银白透明玻璃，百搭耐看。',
+              },
+              {
+                id: 'rose' as const,
+                title: '柔和玫瑰粉玻璃光晕',
+                desc: '温润浪漫的浅玫瑰折射底色与微光边缘。',
+              },
+            ].map((opt) => {
+              const active = (personalization.liquidButtonTint || 'cover') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    updatePersonalization({ liquidButtonTint: opt.id });
+                    showToast(`已切换液态玻璃配色：${opt.title}`);
+                  }}
+                  className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                    active
+                      ? 'bg-white/[0.13] border-white/35 shadow-lg'
+                      : 'bg-white/[0.03] border-white/10 hover:bg-white/[0.07]'
+                  }`}
+                >
+                  <div className="text-sm font-semibold text-white">{opt.title}</div>
+                  <p className="text-xs text-white/55 mt-1 leading-relaxed">{opt.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 3. Motion Selector */}
+        <div className="space-y-2.5">
+          <h3 className="text-xs font-medium text-white/70">动态交互质感</h3>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {[
+              {
+                id: 'jelly' as const,
+                title: '流体高光 + 弹性果冻',
+                desc: '悬停斜向扫光、光标跟随折射与灵动弹簧按压回弹。',
+              },
+              {
+                id: 'subtle' as const,
+                title: '轻柔微光 + 平滑按压',
+                desc: '克制的内部柔光流动与细腻平滑的轻触反馈。',
+              },
+              {
+                id: 'static' as const,
+                title: '静态通透玻璃',
+                desc: '零额外动态效果，更加冷静克制且省电。',
+              },
+            ].map((opt) => {
+              const active = (personalization.liquidButtonMotion || 'jelly') === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    updatePersonalization({ liquidButtonMotion: opt.id });
+                    showToast(`已切换液态玻璃动效：${opt.title}`);
+                  }}
+                  className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                    active
+                      ? 'bg-white/[0.13] border-white/35 shadow-lg'
+                      : 'bg-white/[0.03] border-white/10 hover:bg-white/[0.07]'
+                  }`}
+                >
+                  <div className="text-sm font-semibold text-white">{opt.title}</div>
+                  <p className="text-xs text-white/55 mt-1 leading-relaxed">{opt.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        </div>
+        )}
+      </section>
+
+      {/* Theme & Color Sync (Collapsible) */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleAccordion('theme')}
+          aria-expanded={Boolean(openAccordions.theme)}
+          className="w-full p-4 sm:px-6 sm:py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Palette className="w-5 h-5 shrink-0" style={{ color: activePalette.primary }} />
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-white">主题与配色方案</h2>
+              <p className="text-xs text-white/50 truncate mt-0.5">
+                {THEME_OPTIONS.find((t) => t.id === personalization.themePreset)?.name ||
+                  '智能封面流彩'}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-200 ${
+              openAccordions.theme ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {openAccordions.theme && (
+        <div className="px-5 pb-5 sm:px-6 sm:pb-6 pt-3 space-y-5 border-t border-white/8">
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {THEME_OPTIONS.map((t) => {
@@ -662,14 +1231,41 @@ export const SettingsPage: React.FC = () => {
             className="accent-rose-500 w-4 h-4 shrink-0"
           />
         </label>
+        </div>
+        )}
       </section>
 
-      {/* Visualizers & Animation Intensity */}
-      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-5">
-        <div className="flex items-center gap-2.5">
-          <Waves className="w-5 h-5" style={{ color: activePalette.secondary }} />
-          <h2 className="text-base font-semibold text-white">可视化与动画性能</h2>
-        </div>
+      {/* Visualizers & Animation Intensity (Collapsible) */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleAccordion('visualizer')}
+          aria-expanded={Boolean(openAccordions.visualizer)}
+          className="w-full p-4 sm:px-6 sm:py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Waves className="w-5 h-5 shrink-0" style={{ color: activePalette.secondary }} />
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-white">可视化与动画性能</h2>
+              <p className="text-xs text-white/50 truncate mt-0.5">
+                {
+                  { low: '低功耗', balanced: '均衡流畅', high: '高帧绚丽' }[
+                    personalization.animationIntensity || 'balanced'
+                  ]
+                }{' '}
+                · 光晕 {personalization.glowIntensity ?? 65}%
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-200 ${
+              openAccordions.visualizer ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {openAccordions.visualizer && (
+        <div className="px-5 pb-5 sm:px-6 sm:pb-6 pt-3 space-y-5 border-t border-white/8">
 
         <div>
           <span className="text-xs text-white/70 block mb-2.5">
@@ -782,6 +1378,8 @@ export const SettingsPage: React.FC = () => {
             />
           </div>
         </div>
+        </div>
+        )}
       </section>
 
       {/* IndexedDB Storage Diagnostics & Management */}
@@ -814,8 +1412,13 @@ export const SettingsPage: React.FC = () => {
         <div className="space-y-2">
           <div className="flex flex-wrap justify-between gap-2 text-xs text-white/75 font-mono-tabular">
             <span>
-              已保存 {tracks.length} 首曲目 · {savedAudioPresets.length} 套音效预设 · 已用{' '}
-              {formatFileSize(storageInfo.usageBytes)}
+              已保存 {tracks.length} 首曲目 · {savedAudioPresets.length} 套音效预设
+              {inventory && inventory.mvExportResultsCount > 0
+                ? ` · ${inventory.mvExportResultsCount} 个已导出 MV 缓存 (${formatFileSize(
+                    inventory.mvExportResultsBytes
+                  )})`
+                : ''}{' '}
+              · 已用 {formatFileSize(storageInfo.usageBytes)}
             </span>
             <span>
               可用配额 {(effectiveQuotaBytes / (1024 * 1024 * 1024)).toFixed(1)} GB
@@ -841,6 +1444,17 @@ export const SettingsPage: React.FC = () => {
               </p>
             )}
         </div>
+
+        <StorageManagerPanel
+          accentColor={activePalette.primary}
+          secondaryColor={activePalette.secondary}
+          onDataChanged={async () => {
+            await reloadAllLibraryData();
+            await reloadTasksFromStorage();
+            await refreshStorage();
+          }}
+          showToast={showToast}
+        />
 
         {backupProgress && (
           <div className="p-3 rounded-xl bg-white/[0.08] border border-white/20 text-xs text-white flex items-center gap-2.5">
@@ -903,39 +1517,27 @@ export const SettingsPage: React.FC = () => {
           </button>
 
           <div className="ml-auto flex items-center gap-2">
-            {!confirmReset ? (
-              <button
-                type="button"
-                onClick={() => setConfirmReset(true)}
-                className="px-4 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-medium text-rose-200 flex items-center gap-2 cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>清空或重置曲库</span>
-              </button>
-            ) : (
-              <div className="flex items-center gap-2 bg-rose-500/20 border border-rose-500/35 p-1.5 rounded-xl">
-                <span className="text-xs text-rose-100 px-2 font-medium">确认清空所有数据？</span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    setConfirmReset(false);
-                    await resetLibrary();
-                    await refreshStorage();
-                    showToast('已清空本地曲库');
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-semibold text-white cursor-pointer"
-                >
-                  确认
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmReset(false)}
-                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/16 text-xs font-medium text-white cursor-pointer"
-                >
-                  取消
-                </button>
-              </div>
-            )}
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await confirmDanger({
+                  title: '清空或重置本地曲库',
+                  message:
+                    '确定要清空当前浏览器中的所有本地曲目、专辑封面、歌单、MV 视频与分离音轨吗？此操作无法撤销。',
+                  detail: '建议清空前先导出数据包备份；服务端已加密保存的 AI API 密钥不会被删除。',
+                  confirmLabel: '确认清空所有数据',
+                  tone: 'danger',
+                });
+                if (!ok) return;
+                await resetLibrary();
+                await refreshStorage();
+                showToast('已清空本地曲库');
+              }}
+              className="px-4 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-medium text-rose-200 flex items-center gap-2 cursor-pointer"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>清空或重置曲库</span>
+            </button>
           </div>
         </div>
 
@@ -1036,10 +1638,14 @@ export const SettingsPage: React.FC = () => {
                   },
                   {
                     key: 'includeAiData',
-                    title: 'AI 服务商配置与任务中心记录',
+                    title: 'AI 智能管理中心数据与任务记录',
                     desc: `${inventory?.aiProvidersCount ?? 0} 个 AI 服务、${
-                      inventory?.aiTasksCount ?? 0
-                    } 条任务记录（不含 API 密钥）`,
+                      inventory?.stemServicesCount ?? 0
+                    } 个分离引擎、${inventory?.aiTasksCount ?? 0} 条任务记录${
+                      (inventory?.aiSavedKeysCount ?? 0) > 0
+                        ? `（含 ${inventory?.aiSavedKeysCount} 把已保存密钥，下方可设密码加密打包）`
+                        : '（含默认引擎与内置模型偏好）'
+                    }`,
                   },
                 ] as {
                   key: keyof BackupSelectionOptions;
@@ -1073,6 +1679,30 @@ export const SettingsPage: React.FC = () => {
                 </label>
               ))}
             </div>
+
+            {exportOptions.includeAiData && (
+              <div className="rounded-xl bg-white/[0.04] border border-white/12 p-3.5 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-white">
+                  <Lock className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  <span>AI 智能管理中心密钥加密打包密码（可选）</span>
+                </div>
+                <p className="text-[11px] text-white/55 leading-relaxed">
+                  {(inventory?.aiSavedKeysCount ?? 0) > 0
+                    ? `检测到服务端保险库已保存 ${inventory?.aiSavedKeysCount} 把第三方 API 密钥。输入 ≥4 位密码将通过 AES-256-GCM 加密后随数据包一起下载；留空则仅导出服务地址、模型与偏好配置（绝不明文导出密钥，也不含内置通道系统密钥）。`
+                    : '当前暂无第三方 API 密钥；导出数据包将自动包含默认服务、内置模型偏好、服务配置与任务记录。'}
+                </p>
+                {(inventory?.aiSavedKeysCount ?? 0) > 0 && (
+                  <input
+                    type="password"
+                    value={aiExportPassphrase}
+                    onChange={(e) => setAiExportPassphrase(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder="输入 ≥4 位密码以加密打包已保存的 API 密钥（留空则不打包密钥）"
+                    className="w-full sm:max-w-md px-3 py-2 rounded-xl bg-black/35 border border-white/15 text-xs text-white font-mono-tabular outline-none focus:border-white/40"
+                  />
+                )}
+              </div>
+            )}
 
             {/* Multi-volume Download List when backup was safely sharded */}
             {readyVolumes.length > 1 && (
@@ -1362,8 +1992,14 @@ export const SettingsPage: React.FC = () => {
                   {
                     key: 'includeAiData',
                     available: inspectedBatch.availableOptions.includeAiData,
-                    title: 'AI 服务商配置与任务记录',
-                    desc: `包含 ${inspectedBatch.manifest.aiProvidersCount} 个 AI 服务配置、${inspectedBatch.manifest.aiTasksCount} 条任务记录（保留本机已有密钥）`,
+                    title: 'AI 智能管理中心配置与任务记录',
+                    desc: `包含 ${inspectedBatch.manifest.aiProvidersCount} 个 AI 服务配置、${
+                      inspectedBatch.manifest.aiTasksCount
+                    } 条任务记录${
+                      inspectedBatch.manifest.hasEncryptedAiKeys
+                        ? `（内含 ${inspectedBatch.manifest.aiEncryptedKeysCount ?? 0} 把 AES-256-GCM 加密密钥）`
+                        : '（保留本机已有密钥）'
+                    }`,
                   },
                 ] as {
                   key: keyof BackupSelectionOptions;
@@ -1403,6 +2039,28 @@ export const SettingsPage: React.FC = () => {
                 </label>
               ))}
             </div>
+
+            {importOptions.includeAiData && inspectedBatch.manifest.hasEncryptedAiKeys && (
+              <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/25 p-3.5 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-emerald-100">
+                  <Lock className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  <span>
+                    此数据包内含 {inspectedBatch.manifest.aiEncryptedKeysCount || ''} 把加密的 AI 密钥
+                  </span>
+                </div>
+                <p className="text-[11px] text-emerald-100/75 leading-relaxed">
+                  请输入导出时设置的加密密码以解密并还原密钥到服务端保险库；若留空则仅还原服务商、模型与偏好配置。
+                </p>
+                <input
+                  type="password"
+                  value={aiImportPassphrase}
+                  onChange={(e) => setAiImportPassphrase(e.target.value)}
+                  autoComplete="current-password"
+                  placeholder="输入解密密码（留空则跳过还原密钥）"
+                  className="w-full sm:max-w-md px-3 py-2 rounded-xl bg-black/35 border border-white/15 text-xs text-white font-mono-tabular outline-none focus:border-white/40"
+                />
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
               <span className="text-[11px] text-white/60">
@@ -1495,7 +2153,17 @@ export const SettingsPage: React.FC = () => {
                     </div>
                     <button
                       type="button"
-                      onClick={() => removePendingMvTimeline(p.id)}
+                      onClick={async () => {
+                        const ok = await confirmDanger({
+                          title: '删除暂存 MV 预设',
+                          message: `确定要删除待匹配的 MV 前瞻/后端时间预设「${p.mvTitle || p.fileName || 'MV 预设'}」吗？`,
+                          detail: '删除后，后续导入对应 MV 视频时将不再自动匹配此时间轴预设。',
+                          confirmLabel: '确认删除',
+                          tone: 'danger',
+                        });
+                        if (!ok) return;
+                        await removePendingMvTimeline(p.id);
+                      }}
                       className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-200 cursor-pointer shrink-0"
                       title="删除此暂存预设"
                     >

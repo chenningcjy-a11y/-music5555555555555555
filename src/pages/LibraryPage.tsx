@@ -17,6 +17,7 @@ import {
 import { TrackInfoEditModal } from '../components/TrackInfoEditModal';
 import { TrackPackageExportModal } from '../components/export/TrackPackageExportModal';
 import { ArtistClassificationPanel } from '../components/library/ArtistClassificationPanel';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic } from '../context/MusicContext';
 import { TrackMetadata } from '../types/music';
 import { buildArtistPartitionGroups } from '../utils/artistGrouping';
@@ -48,7 +49,9 @@ export const LibraryPage: React.FC = () => {
     loadDemoLibrary,
     personalization,
     updatePersonalization,
+    openWebSongSearch,
   } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
@@ -199,6 +202,14 @@ export const LibraryPage: React.FC = () => {
               加载内置示例
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => openWebSongSearch('')}
+            className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-xs sm:text-sm font-medium text-white flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Search className="w-4 h-4" />
+            全网搜歌下载 MP3
+          </button>
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -503,8 +514,8 @@ export const LibraryPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setExportingTrackId(track.id)}
-                    title="导出同款播放视频与完整歌曲文件夹"
-                    aria-label="导出同款播放视频与完整歌曲文件夹"
+                    title="下载同款效果视频"
+                    aria-label="下载同款效果视频"
                     className="min-w-[38px] min-h-[38px] sm:min-w-[40px] sm:min-h-[40px] flex items-center justify-center rounded-xl text-white/65 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
@@ -512,7 +523,18 @@ export const LibraryPage: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => deleteTrack(track.id)}
+                    onClick={async () => {
+                      const ok = await confirmDanger({
+                        title: '删除本地曲目',
+                        message: `确定要从本地曲库中永久删除歌曲「${track.title}」吗？`,
+                        detail:
+                          '该歌曲的音频文件、封面、歌词、关联 MV 及已分离音轨都将一并移除且无法恢复。',
+                        confirmLabel: '确认删除歌曲',
+                        tone: 'danger',
+                      });
+                      if (!ok) return;
+                      await deleteTrack(track.id);
+                    }}
                     title="删除歌曲"
                     aria-label="删除歌曲"
                     className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-white/45 hover:text-rose-300 hover:bg-white/10 transition-colors cursor-pointer"

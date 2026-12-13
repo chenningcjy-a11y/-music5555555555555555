@@ -1,6 +1,10 @@
 import {
   AudioDspSettings,
   EqPresetName,
+  FontPresetId,
+  LiquidGlassPresetId,
+  LiquidTypographySettings,
+  LyricJumpStyle,
   PersonalizationSettings,
   PlaybackPrefs,
   TrackColorPalette,
@@ -53,9 +57,175 @@ export const DEFAULT_AUDIO_SETTINGS: AudioDspSettings = {
   instrumentalMuted: false,
 };
 
+export const DEFAULT_LIQUID_TYPOGRAPHY: LiquidTypographySettings = {
+  enabled: false,
+  presetId: 'original',
+  fontPreset: 'follow',
+  placementMode: 'custom',
+  targets: {
+    lyrics: true,
+    playerTitles: true,
+    navigation: false,
+    headers: false,
+    cards: false,
+  },
+  fontScalePct: 100,
+  fontWeight: 500,
+  letterSpacingEm: 0,
+  lineHeight: 1.45,
+  glassTranslucencyPct: 78,
+  glassBlurPx: 18,
+  specularIntensityPct: 82,
+  refractionChromaticPct: 36,
+  depthShadowPct: 64,
+  liquidTintStrengthPct: 42,
+  glassBackdropPill: false,
+};
+
+export interface LiquidTypographyPresetDef {
+  id: Exclude<LiquidGlassPresetId, 'custom'>;
+  name: string;
+  subtitle: string;
+  values: Omit<LiquidTypographySettings, 'placementMode' | 'targets' | 'fontPreset'>;
+}
+
+export const LIQUID_TYPOGRAPHY_PRESETS: LiquidTypographyPresetDef[] = [
+  {
+    id: 'original',
+    name: '原样还原',
+    subtitle: '关闭液态光学效果，保持系统初始干净排版',
+    values: {
+      enabled: false,
+      presetId: 'original',
+      fontScalePct: 100,
+      fontWeight: 500,
+      letterSpacingEm: 0,
+      lineHeight: 1.45,
+      glassTranslucencyPct: 100,
+      glassBlurPx: 0,
+      specularIntensityPct: 0,
+      refractionChromaticPct: 0,
+      depthShadowPct: 0,
+      liquidTintStrengthPct: 0,
+      glassBackdropPill: false,
+    },
+  },
+  {
+    id: 'ios27-crystal',
+    name: 'iOS 27 通透水晶',
+    subtitle: '清澈晶透字形配顶部镜面高光与纯光学折射质感',
+    values: {
+      enabled: true,
+      presetId: 'ios27-crystal',
+      fontScalePct: 104,
+      fontWeight: 550,
+      letterSpacingEm: 0.01,
+      lineHeight: 1.48,
+      glassTranslucencyPct: 84,
+      glassBlurPx: 18,
+      specularIntensityPct: 88,
+      refractionChromaticPct: 34,
+      depthShadowPct: 68,
+      liquidTintStrengthPct: 40,
+      glassBackdropPill: false,
+    },
+  },
+  {
+    id: 'ios27-frost',
+    name: '极地冰雾磨砂',
+    subtitle: '柔润冰雾透光字形，漫射柔光与高对比度景深',
+    values: {
+      enabled: true,
+      presetId: 'ios27-frost',
+      fontScalePct: 102,
+      fontWeight: 600,
+      letterSpacingEm: 0.015,
+      lineHeight: 1.5,
+      glassTranslucencyPct: 90,
+      glassBlurPx: 24,
+      specularIntensityPct: 74,
+      refractionChromaticPct: 18,
+      depthShadowPct: 76,
+      liquidTintStrengthPct: 26,
+      glassBackdropPill: false,
+    },
+  },
+  {
+    id: 'ios27-prism',
+    name: '虹彩棱镜折射',
+    subtitle: '强化字体边缘光学色散与主题流彩辉光，纯净无框',
+    values: {
+      enabled: true,
+      presetId: 'ios27-prism',
+      fontScalePct: 108,
+      fontWeight: 600,
+      letterSpacingEm: 0.02,
+      lineHeight: 1.52,
+      glassTranslucencyPct: 76,
+      glassBlurPx: 20,
+      specularIntensityPct: 96,
+      refractionChromaticPct: 82,
+      depthShadowPct: 70,
+      liquidTintStrengthPct: 78,
+      glassBackdropPill: false,
+    },
+  },
+  {
+    id: 'ios27-velvet',
+    name: '夜幕悬浮轻羽',
+    subtitle: '无衬底纯光学悬浮字效，轻量通透高雅字距',
+    values: {
+      enabled: true,
+      presetId: 'ios27-velvet',
+      fontScalePct: 104,
+      fontWeight: 450,
+      letterSpacingEm: 0.03,
+      lineHeight: 1.56,
+      glassTranslucencyPct: 86,
+      glassBlurPx: 14,
+      specularIntensityPct: 72,
+      refractionChromaticPct: 24,
+      depthShadowPct: 82,
+      liquidTintStrengthPct: 35,
+      glassBackdropPill: false,
+    },
+  },
+];
+
+export function resolveFontFamilyCss(preset: FontPresetId): string {
+  switch (preset) {
+    case 'editorial':
+      return '"Fraunces", "Lora", "Songti SC", "SimSun", serif';
+    case 'rounded':
+      return '"DM Sans", "Outfit", "PingFang SC", "Noto Sans SC", sans-serif';
+    case 'mono':
+      return '"JetBrains Mono", monospace';
+    case 'classic':
+      return 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+    case 'modern':
+    default:
+      return '"Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", sans-serif';
+  }
+}
+
+export function resolveLiquidTypography(
+  personalization?: Partial<PersonalizationSettings> | null
+): LiquidTypographySettings {
+  const raw = personalization?.liquidTypography;
+  return {
+    ...DEFAULT_LIQUID_TYPOGRAPHY,
+    ...(raw || {}),
+    targets: {
+      ...DEFAULT_LIQUID_TYPOGRAPHY.targets,
+      ...(raw?.targets || {}),
+    },
+  };
+}
+
 export const DEFAULT_PERSONALIZATION: PersonalizationSettings = {
   themePreset: 'adaptive',
   fontPreset: 'modern',
+  liquidTypography: DEFAULT_LIQUID_TYPOGRAPHY,
   followCoverColor: true,
   dynamicBackgroundGlow: true,
   glowIntensity: 75,
@@ -63,6 +233,7 @@ export const DEFAULT_PERSONALIZATION: PersonalizationSettings = {
   reducedMotion: false,
   showBilingualLyrics: true,
   showWordSync: true,
+  lyricJumpStyle: 'silk',
   showVinylParticles: false,
   showLiquidWave: true,
   aiTranslationEngine: 'default',
@@ -90,6 +261,44 @@ export const DEFAULT_PALETTE: TrackColorPalette = {
   rgbPrimary: [232, 67, 127],
   rgbSecondary: [139, 61, 255],
 };
+
+export const LYRIC_JUMP_STYLE_OPTIONS: {
+  id: LyricJumpStyle;
+  name: string;
+  tag: string;
+  desc: string;
+}[] = [
+  {
+    id: 'silk',
+    name: '丝滑流韵',
+    tag: '经典优雅',
+    desc: '柔顺阻尼曲线轻盈推移，如丝绸拂过般自然落位，耐看且沉浸',
+  },
+  {
+    id: 'spring',
+    name: '灵动弹性',
+    tag: 'Q弹跃动',
+    desc: '带细腻回弹过冲的活力弹跳，当前歌词轻快上跃，节奏感鲜明',
+  },
+  {
+    id: 'wave',
+    name: '律动波浪',
+    tag: '涟漪起伏',
+    desc: '伴随弧线微摆与层叠错峰涟漪依次浮起，灵动如水波荡漾',
+  },
+  {
+    id: 'bloom',
+    name: '光影绽放',
+    tag: '电影景深',
+    desc: '从柔雾景深中轻柔聚焦缩放绽放，呈现影院级聚光字幕质感',
+  },
+  {
+    id: 'glide',
+    name: '轻盈跃升',
+    tag: '羽翼舒展',
+    desc: '斜向轻跃并微倾归正，带有悬浮呼吸感，适合抒情与空灵曲风',
+  },
+];
 
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';

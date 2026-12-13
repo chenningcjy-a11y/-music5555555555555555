@@ -15,6 +15,7 @@ import {
   Play,
   Repeat,
   Repeat1,
+  Search,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -32,12 +33,13 @@ import { LyricsView } from '../components/lyrics/LyricsView';
 import { AlbumVinylStage } from '../components/visualizers/AlbumVinylStage';
 import { FullscreenCoverFluidStage } from '../components/visualizers/FullscreenCoverFluidStage';
 import { LiquidWaveCanvas } from '../components/visualizers/LiquidWaveCanvas';
-import { MvStageLayer } from '../components/visualizers/MvStageLayer';
+import { LiquidGlassButton } from '../components/ui/LiquidGlassButton';
 import { useMusic, usePlaybackTime } from '../context/MusicContext';
 import {
   formatBitrate,
   formatSampleRate,
   formatTime,
+  resolveLiquidTypography,
 } from '../utils/constants';
 
 export const PlayerPage: React.FC = () => {
@@ -82,7 +84,13 @@ export const PlayerPage: React.FC = () => {
     standaloneMvConnected,
     skipMvPhase,
     seekMvTimeline,
+    openWebSongSearch,
   } = useMusic();
+
+  const liquidTypo = resolveLiquidTypography(personalization);
+  const isLiquidLyricsActive =
+    liquidTypo.enabled &&
+    (liquidTypo.placementMode === 'all' || liquidTypo.targets.lyrics);
 
   const {
     currentTime,
@@ -245,14 +253,6 @@ export const PlayerPage: React.FC = () => {
     effectiveDuration > 0 ? Math.min(100, (displayTime / effectiveDuration) * 100) : 0;
 
   if (isFullscreen) {
-    const showInPageMv = Boolean(
-      personalization.mvBackgroundEnabled !== false &&
-        activeMv &&
-        activeMvVideoUrl &&
-        !personalization.mvStandaloneOnly &&
-        !standaloneMvConnected
-    );
-
     const triggerMvSkipOverlay = () => {
       if (mvPhase === 'normal' || !mvSkipLabel) return;
       setShowMvSkipOnTap(true);
@@ -272,36 +272,23 @@ export const PlayerPage: React.FC = () => {
         }}
         className="relative h-full w-full overflow-hidden"
       >
-        {/* In-page MV Theater / Background Layer (automatically yields to standalone webpage if connected or standalone-only) */}
-        {showInPageMv && activeMv && (
-          <MvStageLayer
-            src={activeMvVideoUrl}
-            isPlaying={isPlaying}
-            targetTime={mvTargetTime}
-            playbackRate={1}
-            muted={mvVideoMuted || muted}
-            audioGain={mvAudioGain}
-            volume={volume}
-            blurPx={0}
-            opacityPct={100}
-            isTheaterClarity={true}
-          />
-        )}
 
-        {/* Top-Left Corner Skip Intro / Mid-Break / Outro Button — strictly hidden until clicked/tapped */}
+        {/* Top-Left Corner Skip Intro / Mid-Break / Outro Button (iOS 27 Liquid Glass) */}
         {mvPhase !== 'normal' && mvSkipLabel && showMvSkipOnTap && (
           <div className="fixed top-5 left-5 z-40 flex items-center">
-            <button
-              type="button"
+            <LiquidGlassButton
+              size="lg"
+              texture={personalization.liquidButtonTexture || 'crystal'}
+              tint={personalization.liquidButtonTint || 'cover'}
+              motion={personalization.liquidButtonMotion || 'jelly'}
               onClick={() => {
                 setShowMvSkipOnTap(false);
                 skipMvPhase();
               }}
-              className="min-h-[44px] px-4 py-2 rounded-2xl bg-black/68 hover:bg-black/85 backdrop-blur-xl border border-white/25 text-sm font-semibold text-white shadow-2xl flex items-center gap-2 transition-transform active:scale-95 cursor-pointer"
             >
-              <SkipForward className="w-4 h-4" />
+              <SkipForward className="w-4 h-4 shrink-0" />
               <span>{mvSkipLabel}</span>
-            </button>
+            </LiquidGlassButton>
           </div>
         )}
 
@@ -352,7 +339,8 @@ export const PlayerPage: React.FC = () => {
           className="relative z-20 h-full w-full grid grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-rows-1 md:grid-cols-2"
           style={{
             opacity: mvUiOpacity,
-            transition: 'opacity 110ms linear',
+            transition: 'opacity 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+            willChange: 'opacity',
             pointerEvents: mvUiOpacity < 0.15 ? 'none' : 'auto',
           }}
         >
@@ -368,10 +356,16 @@ export const PlayerPage: React.FC = () => {
 
               {/* Song Name & Artist right below Square Album Cover */}
               <div className="w-full max-w-[390px] text-center pt-3 px-2 shrink-0 drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]">
-                <h2 className="font-display text-lg sm:text-xl font-semibold text-white truncate">
+                <h2
+                  data-lg-target="title"
+                  className="lumina-lg-title-main font-display text-lg sm:text-xl font-semibold text-white truncate"
+                >
                   {currentTrack ? currentTrack.title : 'LUMINA MUSIC'}
                 </h2>
-                <p className="text-xs sm:text-sm text-white/80 truncate mt-0.5">
+                <p
+                  data-lg-target="title-sub"
+                  className="lumina-lg-title-sub text-xs sm:text-sm text-white/80 truncate mt-0.5"
+                >
                   {currentTrack ? currentTrack.artist : '等待播放曲目'}
                 </p>
               </div>
@@ -461,11 +455,13 @@ export const PlayerPage: React.FC = () => {
           </section>
 
           {/* RIGHT HALF: Vertically Centered 3-Line Real-Time Synced Lyrics */}
-          <section className="relative h-full min-h-0 flex items-center justify-center px-6 sm:px-10 lg:px-14 py-6 sm:py-10">
+          <section className="relative h-full min-h-0 min-w-0 flex items-center justify-center px-6 sm:px-10 lg:px-14 py-6 sm:py-10">
             <FullscreenThreeLineLyrics
               lyricsRaw={currentTrack?.lyricsRaw}
               currentTime={currentTime}
               offsetMs={currentTrack?.lyricsOffsetMs || 0}
+              liquidGlassActive={isLiquidLyricsActive}
+              jumpStyle={personalization.lyricJumpStyle || 'silk'}
             />
           </section>
         </div>
@@ -498,8 +494,8 @@ export const PlayerPage: React.FC = () => {
       <div
         className={`relative z-10 flex-1 min-h-0 w-full mx-auto grid items-center ${
           showLyricsInPlayer
-            ? 'px-4 sm:px-6 lg:px-10 pt-3 sm:pt-5 pb-20 sm:pb-24 grid-cols-1 md:grid-cols-12 gap-6 lg:gap-10'
-            : 'max-w-2xl px-4 sm:px-6 lg:px-10 pt-3 sm:pt-5 pb-20 sm:pb-24 grid-cols-1 gap-6 lg:gap-10'
+            ? 'px-4 sm:px-6 lg:px-10 pt-2 sm:pt-3 pb-20 sm:pb-24 grid-cols-1 md:grid-cols-12 gap-6 lg:gap-10'
+            : 'max-w-2xl px-4 sm:px-6 lg:px-10 pt-2 sm:pt-3 pb-20 sm:pb-24 grid-cols-1 gap-6 lg:gap-10'
         }`}
       >
         {/* Left Column: Vinyl Stage + Track Info + Transport Controls */}
@@ -523,7 +519,10 @@ export const PlayerPage: React.FC = () => {
           {/* Track Identity & Genuine Technical Metadata */}
           <div className="w-full text-center px-2 max-w-md mt-2 space-y-1.5">
             <div className="flex items-center justify-center gap-2">
-              <h1 className="font-display font-semibold text-white truncate max-w-full text-xl sm:text-2xl lg:text-[26px]">
+              <h1
+                data-lg-target="title"
+                className="lumina-lg-title-main font-display font-semibold text-white truncate max-w-full text-xl sm:text-2xl lg:text-[26px]"
+              >
                 {currentTrack ? currentTrack.title : '暂无播放曲目'}
               </h1>
               {currentTrack && (
@@ -538,7 +537,10 @@ export const PlayerPage: React.FC = () => {
                 </button>
               )}
             </div>
-            <p className="truncate text-sm text-white/70">
+            <p
+              data-lg-target="title-sub"
+              className="lumina-lg-title-sub truncate text-sm text-white/70"
+            >
               {currentTrack
                 ? `${currentTrack.artist} · ${currentTrack.album}`
                 : '前往「我的音乐」导入本地音频文件'}
@@ -740,14 +742,27 @@ export const PlayerPage: React.FC = () => {
 
               <div className="flex items-center gap-1">
                 {!currentTrack && (
-                  <button
-                    type="button"
-                    onClick={() => setActivePage('library')}
-                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <FileMusic className="w-3.5 h-3.5" />
-                    导入歌曲
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => openWebSongSearch('')}
+                      className="px-3 py-1.5 rounded-xl text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+                      style={{
+                        background: `linear-gradient(135deg, ${activePalette.primary}, ${activePalette.secondary})`,
+                      }}
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      全网搜歌
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActivePage('library')}
+                      className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <FileMusic className="w-3.5 h-3.5" />
+                      导入歌曲
+                    </button>
+                  </div>
                 )}
 
                 {currentTrack && (
@@ -832,9 +847,22 @@ export const PlayerPage: React.FC = () => {
                     {currentTrack && (
                       <button
                         type="button"
+                        onClick={() => setActivePage('karaoke')}
+                        title="开启 K 歌模式（实时音准条与逐句打分）"
+                        aria-label="K 歌"
+                        className="min-h-[40px] px-3 rounded-xl bg-white/10 hover:bg-white/18 border border-white/14 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        <Mic2 className="w-3.5 h-3.5" style={{ color: activePalette.primary }} />
+                        <span>K 歌</span>
+                      </button>
+                    )}
+
+                    {currentTrack && (
+                      <button
+                        type="button"
                         onClick={() => setExportModalOpen(true)}
-                        title="一键导出同款播放视频与完整歌曲文件夹"
-                        aria-label="一键导出同款播放视频与完整歌曲文件夹"
+                        title="下载同款效果视频"
+                        aria-label="下载同款效果视频"
                         className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-white/75 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
                       >
                         <Download className="w-[18px] h-[18px]" />
@@ -1004,6 +1032,7 @@ export const PlayerPage: React.FC = () => {
               palette={activePalette}
               showBilingual={personalization.showBilingualLyrics}
               showWordSync={personalization.showWordSync}
+              jumpStyle={personalization.lyricJumpStyle || 'silk'}
               onSeek={seekTo}
               onAdjustOffset={
                 currentTrack
@@ -1019,6 +1048,7 @@ export const PlayerPage: React.FC = () => {
               isTranslating={isTranslatingLyrics}
               compact
               immersive={false}
+              liquidGlassActive={isLiquidLyricsActive}
             />
           </section>
         )}

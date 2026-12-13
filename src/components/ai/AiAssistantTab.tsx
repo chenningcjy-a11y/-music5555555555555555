@@ -426,6 +426,33 @@ export const AiAssistantTab: React.FC<AiAssistantTabProps> = ({
           </div>
         </div>
 
+        {selectedProviderId === '__builtin_gemini__' && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-white/55">内置双模型直切：</span>
+            {[
+              { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+              { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite' },
+            ].map((item) => {
+              const active =
+                selectedModel === item.id || selectedModel.startsWith(`${item.id}::`);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSelectedModel(item.id)}
+                  className={`px-3 py-1 rounded-xl border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-sky-400/20 border-sky-300/60 text-white font-semibold'
+                      : 'bg-black/25 border-white/12 text-white/70 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/60 border-t border-white/8 pt-3">
           <span>
             模型能力：

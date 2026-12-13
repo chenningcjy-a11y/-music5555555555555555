@@ -18,6 +18,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { TaskDetailView } from '../components/tasks/TaskDetailView';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic } from '../context/MusicContext';
 import { isRunningOrQueuedStatus, useTaskCenter } from '../context/TaskCenterContext';
 import { AiTaskCategory, AiTaskRecord, AiTaskStatus } from '../types/ai';
@@ -70,6 +71,7 @@ function renderStatusIcon(status: AiTaskStatus) {
 
 export const AiTasksPage: React.FC = () => {
   const { tracks, currentTrack, activePalette, showToast } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
   const {
     tasks,
     selectedTaskId,
@@ -86,6 +88,7 @@ export const AiTasksPage: React.FC = () => {
     cancelTask,
     retryTask,
     deleteTaskRecord,
+    deleteTaskMvExportResult,
     clearCompletedOrAllTasks,
   } = useTaskCenter();
 
@@ -212,7 +215,15 @@ export const AiTasksPage: React.FC = () => {
           {tasks.length > 0 && (
             <button
               type="button"
-              onClick={() => void clearCompletedOrAllTasks()}
+              onClick={async () => {
+                const ok = await confirmDanger({
+                  title: '清空已结束的任务记录',
+                  message: '确定要删除所有已完成、已取消或失败的任务记录及其中缓存的导出文件吗？',
+                  detail: '进行中或可断点续传的 MV 任务将被保留；曲库中的原始歌曲与 MV 源文件不受影响。',
+                  confirmLabel: '确认清空',
+                });
+                if (ok) await clearCompletedOrAllTasks();
+              }}
               className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-rose-500/20 border border-white/12 text-xs text-white/75 hover:text-rose-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -295,7 +306,7 @@ export const AiTasksPage: React.FC = () => {
             {filterTab === 'all' ? '暂无 AI 后台任务记录' : '当前筛选分类下暂无任务'}
           </p>
           <p className="text-xs text-white/50 max-w-lg mx-auto leading-relaxed">
-            您可以在上方选择任意曲库歌曲点击「创建分离任务」，或在播放页点击导出 MV 与歌曲文件夹，也可在「音质与音效」及「AI 智能中心」发起音乐分析与歌词翻译。
+            您可以在上方选择任意曲库歌曲点击「创建分离任务」，或在播放页 / MV 剧场点击下载效果视频，也可在「音质与音效」及「AI 智能中心」发起音乐分析与歌词翻译。
           </p>
         </section>
       ) : (
@@ -405,7 +416,19 @@ export const AiTasksPage: React.FC = () => {
                       task.status === 'paused') && (
                       <button
                         type="button"
-                        onClick={() => void cancelTask(task.id)}
+                        onClick={async () => {
+                          const ok = await confirmDanger({
+                            title: '取消当前任务',
+                            message: `确定要取消任务「${displayTitle}」吗？`,
+                            detail:
+                              task.category === 'mv_export'
+                                ? '取消后将终止合成并丢弃临时断点进度，后续需重新导出。'
+                                : '取消后任务将立即停止，当前进度不会保留。',
+                            confirmLabel: '确认取消任务',
+                            tone: 'warning',
+                          });
+                          if (ok) await cancelTask(task.id);
+                        }}
                         className="min-h-[38px] px-3 py-1.5 rounded-xl bg-rose-600/80 hover:bg-rose-500 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                       >
                         <Square className="w-3 h-3" fill="currentColor" />
@@ -419,7 +442,19 @@ export const AiTasksPage: React.FC = () => {
                       task.status === 'cancelled') && (
                       <button
                         type="button"
-                        onClick={() => void retryTask(task.id)}
+                        onClick={async () => {
+                          if (canResumeMvInterrupted && task.hasResumableCheckpoint) {
+                            const ok = await confirmDanger({
+                              title: '放弃旧断点并重新导出',
+                              message: `任务「${displayTitle}」已有 ${task.progress}% 的可续传断点，确定要放弃断点从头重新导出吗？`,
+                              detail: '如需接着下载，请点击「继续导出」按钮。',
+                              confirmLabel: '确认从头导出',
+                              tone: 'warning',
+                            });
+                            if (!ok) return;
+                          }
+                          await retryTask(task.id);
+                        }}
                         className={
                           canResumeMvInterrupted
                             ? 'min-h-[38px] px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/16 border border-white/12 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap'
@@ -446,17 +481,57 @@ export const AiTasksPage: React.FC = () => {
 
                     {task.status === 'completed' &&
                       (task.category === 'mv_export' ? (
-                        <button
-                          type="button"
-                          onClick={() => void downloadMvExportResult(task.id)}
-                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                          style={{
-                            background: `linear-gradient(135deg, ${activePalette.primary}, ${activePalette.secondary})`,
-                          }}
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>下载文件</span>
-                        </button>
+                        task.mvExportResult && !task.mvExportResult.cacheDeletedAt ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void downloadMvExportResult(task.id)}
+                              className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                              style={{
+                                background: `linear-gradient(135deg, ${activePalette.primary}, ${activePalette.secondary})`,
+                              }}
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>下载文件</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const sizeText =
+                                  task.mvExportResult && task.mvExportResult.sizeBytes > 0
+                                    ? formatFileSize(task.mvExportResult.sizeBytes)
+                                    : '缓存文件';
+                                const ok = await confirmDanger({
+                                  title: '删除已下载的 MV 成品',
+                                  message: `确定要删除「${displayTitle}」已下载的 MV 成品（${sizeText}）吗？`,
+                                  detail:
+                                    '删除后将立即释放该 MV 导出成品占用的本地存储与内存；曲库中的原曲及关联的原始 MV 视频不会被删除，需要时可随时重新导出。',
+                                  confirmLabel: '确认删除并释放内存',
+                                });
+                                if (ok) await deleteTaskMvExportResult(task.id);
+                              }}
+                              title="删除已下载的 MV 成品文件，立即释放本地存储与内存占用"
+                              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/25 text-xs font-medium text-rose-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>
+                                删除已下载 MV
+                                {task.mvExportResult.sizeBytes > 0
+                                  ? ` (${formatFileSize(task.mvExportResult.sizeBytes)})`
+                                  : ''}
+                              </span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void retryTask(task.id)}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/16 border border-white/12 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>重新导出 MV</span>
+                          </button>
+                        )
                       ) : (
                         <button
                           type="button"
@@ -481,7 +556,18 @@ export const AiTasksPage: React.FC = () => {
 
                     <button
                       type="button"
-                      onClick={() => void deleteTaskRecord(task.id)}
+                      onClick={async () => {
+                        const ok = await confirmDanger({
+                          title: '删除任务记录',
+                          message: `确定要删除任务「${displayTitle}」的记录吗？`,
+                          detail:
+                            task.category === 'mv_export'
+                              ? '删除任务记录会同时清理该任务关联的导出 MV 缓存及断点；曲库中的原始歌曲与 MV 源文件将被保留。'
+                              : '仅删除任务记录（曲库中的原始歌曲将被保留）。',
+                          confirmLabel: '确认删除记录',
+                        });
+                        if (ok) await deleteTaskRecord(task.id);
+                      }}
                       title="仅删除任务记录（保留曲库中的原始歌曲）"
                       className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-rose-500/20 border border-white/10 text-xs text-white/60 hover:text-rose-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                     >

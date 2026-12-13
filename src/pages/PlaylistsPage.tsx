@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic } from '../context/MusicContext';
 import { formatTime } from '../utils/constants';
 
@@ -24,6 +25,7 @@ export const PlaylistsPage: React.FC = () => {
     removeTrackFromPlaylist,
     playPlaylist,
   } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
 
   const [selectedId, setSelectedId] = useState<string | null>(
     playlists[0]?.id || null
@@ -217,7 +219,17 @@ export const PlaylistsPage: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => deletePlaylist(pl.id)}
+                      onClick={async () => {
+                        const ok = await confirmDanger({
+                          title: '删除播放列表',
+                          message: `确定要删除播放列表「${pl.name}」吗？`,
+                          detail: `列表内的 ${pl.trackIds.length} 首歌曲仍会保留在「我的音乐库」中。`,
+                          confirmLabel: '确认删除列表',
+                          tone: 'danger',
+                        });
+                        if (!ok) return;
+                        await deletePlaylist(pl.id);
+                      }}
                       title="删除播放列表"
                       className="p-2 rounded-lg text-white/45 hover:text-rose-300 hover:bg-white/10 cursor-pointer"
                     >
@@ -338,9 +350,17 @@ export const PlaylistsPage: React.FC = () => {
                     </span>
                     <button
                       type="button"
-                      onClick={() =>
-                        removeTrackFromPlaylist(selectedPlaylist.id, track.id)
-                      }
+                      onClick={async () => {
+                        const ok = await confirmDanger({
+                          title: '从歌单移除歌曲',
+                          message: `确定要将「${track.title}」从播放列表「${selectedPlaylist.name}」中移除吗？`,
+                          detail: '曲目本体仍保留在「我的音乐库」中。',
+                          confirmLabel: '确认移除',
+                          tone: 'warning',
+                        });
+                        if (!ok) return;
+                        await removeTrackFromPlaylist(selectedPlaylist.id, track.id);
+                      }}
                       title="从列表移除"
                       className="p-2 rounded-lg text-white/45 hover:text-rose-300 hover:bg-white/10 cursor-pointer"
                     >

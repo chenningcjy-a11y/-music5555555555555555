@@ -8,7 +8,7 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
-import { LyricLine, TrackColorPalette } from '../../types/music';
+import { LyricJumpStyle, LyricLine, TrackColorPalette } from '../../types/music';
 import { findActiveLyricIndex, parseLrc } from '../../utils/lrcParser';
 
 interface LyricsViewProps {
@@ -27,6 +27,8 @@ interface LyricsViewProps {
   isTranslating?: boolean;
   compact?: boolean;
   immersive?: boolean;
+  liquidGlassActive?: boolean;
+  jumpStyle?: LyricJumpStyle;
 }
 
 export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
@@ -45,6 +47,8 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
   isTranslating = false,
   compact = false,
   immersive = false,
+  liquidGlassActive = false,
+  jumpStyle = 'silk',
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
@@ -421,15 +425,21 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
                 className={`relative overflow-hidden w-full text-left rounded-2xl transition-[opacity,transform,background-color] duration-[560ms] ease-[cubic-bezier(0.22,1,0.36,1)] origin-left block cursor-pointer ${
                   immersive ? 'pl-5 pr-4 py-2.5' : 'pl-4 pr-3 py-2'
                 } ${opacityClass} ${flowTransformClass} ${
+                  isActive && parsed.hasSyncedTimestamps
+                    ? `lumina-active-line-${jumpStyle}`
+                    : ''
+                } ${
                   isActive
-                    ? immersive
+                    ? immersive || liquidGlassActive
                       ? ''
                       : 'bg-white/[0.08]'
+                    : liquidGlassActive
+                    ? ''
                     : 'hover:bg-white/[0.03]'
                 }`}
                 style={{
                   transitionDelay: cascadeDelayMs ? `${cascadeDelayMs}ms` : undefined,
-                  ...(isActive && immersive
+                  ...(isActive && immersive && !liquidGlassActive
                     ? {
                         background: `radial-gradient(ellipse at 18% 50%, ${palette.primary}1e 0%, rgba(255,255,255,0.035) 55%, transparent 100%)`,
                       }
@@ -449,21 +459,26 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
                 )}
 
                 <p
+                  data-lg-target="lyrics"
                   className={`font-display leading-snug transition-[color,text-shadow] duration-[480ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     isActive
-                      ? immersive
-                        ? 'text-2xl sm:text-3xl xl:text-[34px] font-semibold tracking-tight text-white'
-                        : compact
-                        ? 'text-xl sm:text-2xl font-semibold text-white'
-                        : 'text-2xl sm:text-3xl font-semibold text-white'
-                      : immersive
-                      ? 'text-lg sm:text-xl xl:text-[21px] font-medium text-white/85'
-                      : compact
-                      ? 'text-base sm:text-lg font-medium text-white/85'
-                      : 'text-lg sm:text-xl font-medium text-white/85'
+                      ? `lumina-lg-lyric-active ${
+                          immersive
+                            ? 'text-2xl sm:text-3xl xl:text-[34px] font-semibold tracking-tight text-white'
+                            : compact
+                            ? 'text-xl sm:text-2xl font-semibold text-white'
+                            : 'text-2xl sm:text-3xl font-semibold text-white'
+                        }`
+                      : `lumina-lg-lyric-idle ${
+                          immersive
+                            ? 'text-lg sm:text-xl xl:text-[21px] font-medium text-white/85'
+                            : compact
+                            ? 'text-base sm:text-lg font-medium text-white/85'
+                            : 'text-lg sm:text-xl font-medium text-white/85'
+                        }`
                   }`}
                   style={
-                    isActive
+                    isActive && !liquidGlassActive
                       ? {
                           textShadow: immersive
                             ? `0 0 28px ${palette.primary}bf, 0 4px 18px rgba(0,0,0,0.55)`
@@ -477,7 +492,8 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
 
                 {showBilingual && line.translation && (
                   <p
-                    className={`transition-[color,opacity,transform] duration-[480ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                    data-lg-target="lyrics-sub"
+                    className={`lumina-lg-lyric-sub transition-[color,opacity,transform] duration-[480ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
                       isActive
                         ? immersive
                           ? 'mt-2 text-base sm:text-[17px] text-rose-50/82 font-light tracking-wide'

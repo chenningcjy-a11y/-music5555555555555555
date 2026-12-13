@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Clock,
+  Download,
   ExternalLink,
   Film,
   FolderOpen,
@@ -14,9 +15,11 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { TrackPackageExportModal } from '../components/export/TrackPackageExportModal';
 import { MvAudioWaveformBar } from '../components/visualizers/MvAudioWaveformBar';
 import { MvTheaterAiAssistantCard } from '../components/visualizers/MvTheaterAiAssistantCard';
 import { SongAudioWaveformBar } from '../components/visualizers/SongAudioWaveformBar';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic, usePlaybackTime } from '../context/MusicContext';
 import {
   MvTheaterAiAnalysisResult,
@@ -62,11 +65,13 @@ export const MvPage: React.FC = () => {
     showToast,
   } = useMusic();
   const { currentTime, duration } = usePlaybackTime();
+  const { confirmDanger } = useConfirmDialog();
 
   const [activeTab, setActiveTab] = useState<MvTab>('timeline');
   const [urlInput, setUrlInput] = useState('');
   const [urlTitle, setUrlTitle] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
 
   // Preview video element state inside timeline calibrator
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -194,6 +199,15 @@ export const MvPage: React.FC = () => {
 
   const removeMidBreak = async (breakId: string) => {
     if (!activeMv) return;
+    const target = (timeline.midBreaks || []).find((b) => b.id === breakId);
+    const ok = await confirmDanger({
+      title: '删除中段剧情断点',
+      message: `确定要删除中间无音频剧情段「${target?.label || '该中段'}」吗？`,
+      detail: '删除后该时段不再自动暂停歌曲切换 MV 剧情画面。',
+      confirmLabel: '确认删除',
+      tone: 'warning',
+    });
+    if (!ok) return;
     const next = (timeline.midBreaks || []).filter((b) => b.id !== breakId);
     await patchTimeline({ midBreaks: next });
   };
@@ -392,6 +406,17 @@ export const MvPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {currentTrack && (
+            <button
+              type="button"
+              onClick={() => setExportModalOpen(true)}
+              className="min-h-[44px] px-4 py-2 rounded-2xl text-sm font-semibold text-white bg-white/[0.08] hover:bg-white/[0.15] border border-white/15 flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <Download className="w-4 h-4 text-rose-300" />
+              <span>下载效果视频</span>
+            </button>
+          )}
+
           {/* Standalone Webpage Link (real anchor tag, avoids window.open) */}
           <a
             href="/?mvTheater=1"
@@ -1271,7 +1296,17 @@ export const MvPage: React.FC = () => {
                   )}
                   <button
                     type="button"
-                    onClick={() => deleteTrackMv(mv.id)}
+                    onClick={async () => {
+                      const ok = await confirmDanger({
+                        title: '删除 MV 视频版本',
+                        message: `确定要删除 MV「${mv.title}」及其本地视频缓存吗？`,
+                        detail: '该 MV 的视频本体与前瞻/中段/后段时间轴配置将被永久删除。',
+                        confirmLabel: '确认删除 MV',
+                        tone: 'danger',
+                      });
+                      if (!ok) return;
+                      await deleteTrackMv(mv.id);
+                    }}
                     aria-label={`删除 ${mv.title}`}
                     className="min-h-[40px] px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-xs font-medium text-rose-200 cursor-pointer flex items-center gap-1"
                   >
@@ -1418,6 +1453,12 @@ export const MvPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <TrackPackageExportModal
+        open={exportModalOpen}
+        track={currentTrack}
+        onClose={() => setExportModalOpen(false)}
+      />
     </div>
   );
 };

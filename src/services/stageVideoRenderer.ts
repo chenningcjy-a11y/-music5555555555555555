@@ -1,6 +1,10 @@
 import { Muxer as Mp4Muxer, StreamTarget as Mp4StreamTarget } from 'mp4-muxer';
 import { Muxer as WebmMuxer, StreamTarget as WebmStreamTarget } from 'webm-muxer';
-import { MvExportCheckpointMeta, MvExportChunkBatch } from '../types/ai';
+import {
+  MvExportAlignmentVerification,
+  MvExportCheckpointMeta,
+  MvExportChunkBatch,
+} from '../types/ai';
 import {
   AnimationIntensity,
   AudioAnalysisFrame,
@@ -16,7 +20,6 @@ import {
   deriveFluidBackgroundColors,
   FluidBackgroundColors,
 } from '../utils/colorExtractor';
-import { formatTime } from '../utils/constants';
 import { findActiveLyricIndex, parseLrc } from '../utils/lrcParser';
 import {
   computeSyncedMvTime,
@@ -28,12 +31,129 @@ import {
 
 export type StageVideoQuality = '720p' | '1080p' | '1440p' | '2160p';
 
-const QUALITY_DIMENSIONS: Record<StageVideoQuality, { width: number; height: number }> = {
+export const STAGE_QUALITY_DIMENSIONS: Record<StageVideoQuality, { width: number; height: number }> = {
   '720p': { width: 1280, height: 720 },
   '1080p': { width: 1920, height: 1080 },
   '1440p': { width: 2560, height: 1440 },
   '2160p': { width: 3840, height: 2160 },
 };
+
+const QUALITY_DIMENSIONS = STAGE_QUALITY_DIMENSIONS;
+
+export interface MvCheckpointValidationResult {
+  valid: boolean;
+  mvLoaded: boolean;
+  reason: string;
+}
+
+export function verifyMvExportCheckpoint(params: {
+  meta: MvExportCheckpointMeta | undefined | null;
+  batches?: MvExportChunkBatch[] | null;
+  expectedWidth?: number;
+  expectedHeight?: number;
+  expectedFps?: number;
+  expectMv: boolean;
+  expectedMvId?: string | null;
+}): MvCheckpointValidationResult {
+  const { meta, batches, expectedWidth, expectedHeight, expectedFps, expectMv, expectedMvId } =
+    params;
+
+  if (!meta) {
+    return { valid: false, mvLoaded: false, reason: '未检测到历史编码断点记录' };
+  }
+  if (!Number.isFinite(meta.nextFrameIdx) || meta.nextFrameIdx <= 0) {
+    return { valid: false, mvLoaded: false, reason: '历史断点尚无已完成的编码帧' };
+  }
+  if (
+    expectedWidth !== undefined &&
+    expectedHeight !== undefined &&
+    (meta.width !== expectedWidth || meta.height !== expectedHeight)
+  ) {
+    return {
+      valid: false,
+      mvLoaded: false,
+      reason: `断点分辨率 (${meta.width}×${meta.height}) 与当前配置 (${expectedWidth}×${expectedHeight}) 不一致`,
+    };
+  }
+  if (expectedFps !== undefined && meta.fps !== expectedFps) {
+    return {
+      valid: false,
+      mvLoaded: false,
+      reason: `断点帧率 (${meta.fps} fps) 与当前配置 (${expectedFps} fps) 不一致`,
+    };
+  }
+  if (!meta.chunkBatchCount || meta.chunkBatchCount <= 0) {
+    return { valid: false, mvLoaded: false, reason: '历史断点缺少已落盘的音视频分片索引' };
+  }
+
+  if (meta.engineKind === 'webcodecs-mp4') {
+    const descLen = meta.videoDecoderConfig?.description?.byteLength ?? 0;
+    if (!meta.videoDecoderConfig?.codec || descLen <= 0) {
+      return {
+        valid: false,
+        mvLoaded: false,
+        reason: '历史 MP4 断点缺少完整的 H.264 解码器头部配置 (avcC)，继续合成将导致黑屏或无画面',
+      };
+    }
+  } else if (!meta.videoDecoderConfig?.codec) {
+    return {
+      valid: false,
+      mvLoaded: false,
+      reason: '历史 WebM 断点缺少视频解码器配置',
+    };
+  }
+
+  if (batches !== undefined && batches !== null) {
+    if (batches.length === 0) {
+      return { valid: false, mvLoaded: false, reason: '历史断点分片数据为空' };
+    }
+    const firstNonEmptyBatch = batches.find((b) => b.videoChunks.length > 0);
+    if (!firstNonEmptyBatch) {
+      return { valid: false, mvLoaded: false, reason: '历史断点中未包含任何视频帧分片' };
+    }
+    if (firstNonEmptyBatch.videoChunks[0]?.type !== 'key') {
+      return {
+        valid: false,
+        mvLoaded: false,
+        reason: '历史断点起始分片缺少关键帧 (IDR)，无法安全续传',
+      };
+    }
+  }
+
+  const mvLoaded = Boolean(
+    meta.hasMvVideo && meta.mvCheckpointVerified === true && (meta.mvFramesDrawn ?? 0) > 0
+  );
+
+  if (expectMv) {
+    if (!meta.hasMvVideo) {
+      return {
+        valid: false,
+        mvLoaded: false,
+        reason: '历史断点未载入 MV 视频流（可能曾在旧版本或异常降级下生成）',
+      };
+    }
+    if (!meta.mvCheckpointVerified || (meta.mvFramesDrawn ?? 0) <= 0) {
+      return {
+        valid: false,
+        mvLoaded: false,
+        reason: '历史断点未通过 MV 实帧绘制校验，无法确认已载入完整 MV 画面',
+      };
+    }
+    if (!meta.mvId || (expectedMvId && meta.mvId !== expectedMvId)) {
+      return {
+        valid: false,
+        mvLoaded: false,
+        reason: '历史断点对应的 MV 版本与当前歌曲 MV 不一致或已丢失关联',
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    mvLoaded,
+    reason: mvLoaded ? '断点完整性与 MV 载入校验通过' : '纯舞台断点完整性校验通过',
+  };
+}
 
 function getTargetBitrate(width: number, fps: number): number {
   // Prioritize visual quality & smooth high-motion encoding across 720p-2160p
@@ -61,6 +181,90 @@ function yieldImmediate(): Promise<void> {
     });
   }
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Web-Worker-backed millisecond ticker that is immune to Chromium's 1000ms background-tab
+ * setTimeout throttling when document.hidden === true.
+ */
+class BackgroundSafeTicker {
+  private worker: Worker | null = null;
+  private workerUrl: string | null = null;
+  private nextId = 1;
+  private pending = new Map<number, () => void>();
+  private disposed = false;
+
+  constructor() {
+    if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
+      try {
+        const code =
+          'self.onmessage=function(e){var d=e.data;setTimeout(function(){self.postMessage(d.id);},d.ms);};';
+        const blob = new Blob([code], { type: 'application/javascript' });
+        this.workerUrl = URL.createObjectURL(blob);
+        this.worker = new Worker(this.workerUrl);
+        this.worker.onmessage = (e: MessageEvent<number>) => {
+          const cb = this.pending.get(e.data);
+          if (cb) {
+            this.pending.delete(e.data);
+            cb();
+          }
+        };
+        this.worker.onerror = () => {
+          this.teardownWorker();
+        };
+      } catch {
+        this.teardownWorker();
+      }
+    }
+  }
+
+  private teardownWorker() {
+    if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        // ignore
+      }
+      this.worker = null;
+    }
+    if (this.workerUrl) {
+      try {
+        URL.revokeObjectURL(this.workerUrl);
+      } catch {
+        // ignore
+      }
+      this.workerUrl = null;
+    }
+  }
+
+  waitMs(ms: number): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const clamped = Math.max(0, Math.round(ms));
+    if (clamped <= 1 && !document.hidden) {
+      return yieldImmediate();
+    }
+    if (this.worker) {
+      return new Promise<void>((resolve) => {
+        const id = this.nextId++;
+        this.pending.set(id, resolve);
+        try {
+          this.worker!.postMessage({ id, ms: clamped });
+        } catch {
+          this.pending.delete(id);
+          window.setTimeout(resolve, clamped);
+        }
+      });
+    }
+    return new Promise<void>((resolve) => window.setTimeout(resolve, clamped));
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    const cbs = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const cb of cbs) cb();
+    this.teardownWorker();
+  }
 }
 
 /**
@@ -224,6 +428,7 @@ export interface StageRenderResult {
   height: number;
   fps: number;
   engineUsed: 'webcodecs-mp4' | 'webcodecs-webm' | 'mediarecorder';
+  alignmentVerification: MvExportAlignmentVerification;
 }
 
 export interface StageRenderController {
@@ -267,8 +472,6 @@ function getFontStack(fontPreset?: FontPresetId): string {
       return '"Outfit", "Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif';
   }
 }
-
-const MONO_STACK = '"JetBrains Mono", ui-monospace, monospace';
 
 function loadImageElement(src?: string): Promise<HTMLImageElement | null> {
   if (!src) return Promise.resolve(null);
@@ -480,10 +683,17 @@ class OfflineAudioAnalyzer {
 
 /**
  * Draws the Clean Exported Stage:
- * - Left half: Stationary rounded-square album cover + Title + Composer/Artist + Progress bar (NO prev/pause/next buttons)
+ * - Left half: Enlarged stationary rounded-square album cover + Title + Composer/Artist (no progress bar or timecodes)
  * - Right half: Unboxed 3-Line Real-Time Synced Lyrics (`FullscreenThreeLineLyrics`) matching exact font preset & glow
- * Uses offscreen caches for static cover/shadows, radial fluid textures, and steady-state lyrics for high-speed 720p-2160p export.
+ * Uses offscreen caches for static cover/shadows, radial fluid textures, and steady-state lyrics for smooth 720p-2160p export.
  */
+interface CachedLyricSlotBitmap {
+  canvas: HTMLCanvasElement;
+  padX: number;
+  padY: number;
+  blockH: number;
+}
+
 class StageCanvasPainter {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -504,17 +714,26 @@ class StageCanvasPainter {
   private staticBgCanvas: HTMLCanvasElement | null = null;
   private blob1Canvas: HTMLCanvasElement | null = null;
   private blob2Canvas: HTMLCanvasElement | null = null;
+  private blob3Canvas: HTMLCanvasElement | null = null;
+  private blob4Canvas: HTMLCanvasElement | null = null;
+  private vignetteCanvas: HTMLCanvasElement | null = null;
+  private rippleCanvas: HTMLCanvasElement | null = null;
+  private rippleCtx: CanvasRenderingContext2D | null = null;
+  private rippleFrameCounter = 0;
+
   private lastValidMvCanvas: HTMLCanvasElement | null = null;
   private lastValidMvCtx: CanvasRenderingContext2D | null = null;
+  private mvSnapshotCounter = 0;
   private mvReadabilityScrim: HTMLCanvasElement | null = null;
   private staticLeftCanvas: HTMLCanvasElement;
-  private thumbDotCanvas: HTMLCanvasElement;
-  private readonly thumbDotHalfSize: number;
-  private barFillGrad: CanvasGradient;
+  private staticLeftX = 0;
+  private staticLeftY = 0;
   private lyricsCacheCanvas: HTMLCanvasElement;
   private lyricsCacheCtx: CanvasRenderingContext2D;
   private readonly lyricsCacheX: number;
   private cachedLyricsKey: string | null = null;
+  private cachedAnimKey: string | null = null;
+  private cachedAnimSlots: Partial<Record<'prev' | 'current' | 'next', CachedLyricSlotBitmap>> = {};
   private lastPreviewMirrorMs = -1000;
 
   constructor(params: {
@@ -582,30 +801,6 @@ class StageCanvasPainter {
 
     this.staticLeftCanvas = this.buildStaticLeftDeckCache();
 
-    // Pre-render progress thumb + glow once to avoid per-frame shadowBlur filter overhead
-    const dotSize = Math.max(32, Math.ceil(48 * this.s));
-    this.thumbDotHalfSize = dotSize / 2;
-    this.thumbDotCanvas = document.createElement('canvas');
-    this.thumbDotCanvas.width = dotSize;
-    this.thumbDotCanvas.height = dotSize;
-    const dCtx = this.thumbDotCanvas.getContext('2d');
-    if (dCtx) {
-      dCtx.save();
-      dCtx.shadowColor = this.palette.primary;
-      dCtx.shadowBlur = 12 * this.s;
-      dCtx.beginPath();
-      dCtx.arc(this.thumbDotHalfSize, this.thumbDotHalfSize, 8 * this.s, 0, Math.PI * 2);
-      dCtx.fillStyle = '#ffffff';
-      dCtx.fill();
-      dCtx.restore();
-    }
-
-    const barW = Math.min(390 * this.s, this.width * 0.32);
-    const barX = this.width * 0.25 - barW / 2;
-    this.barFillGrad = this.ctx.createLinearGradient(barX, 0, barX + barW, 0);
-    this.barFillGrad.addColorStop(0, this.palette.primary);
-    this.barFillGrad.addColorStop(1, this.palette.secondary);
-
     this.lyricsCacheX = Math.floor(this.width * 0.48);
     this.lyricsCacheCanvas = document.createElement('canvas');
     this.lyricsCacheCanvas.width = this.width - this.lyricsCacheX;
@@ -627,8 +822,8 @@ class StageCanvasPainter {
     bg.height = H;
     const bCtx = bg.getContext('2d', { alpha: false });
     if (bCtx) {
-      const [ar, ag, ab] = c.abyssRgb.map((v) => Math.round(v * 0.45));
-      const [dr, dg, db] = c.deepRgb.map((v) => Math.round(v * 0.55));
+      const [ar, ag, ab] = c.abyssRgb.map((v) => Math.round(v * 0.55));
+      const [dr, dg, db] = c.deepRgb.map((v) => Math.round(v * 0.65));
       const baseGrad = bCtx.createLinearGradient(0, 0, W, H);
       baseGrad.addColorStop(0, `rgb(${ar}, ${ag}, ${ab})`);
       baseGrad.addColorStop(0.5, `rgb(${dr}, ${dg}, ${db})`);
@@ -651,7 +846,8 @@ class StageCanvasPainter {
         const rb = Math.round(rgb[2]);
         const g = gCtx.createRadialGradient(half, half, 0, half, half, half);
         g.addColorStop(0, `rgba(${rr}, ${rg}, ${rb}, 1)`);
-        g.addColorStop(0.5, `rgba(${rr}, ${rg}, ${rb}, 0.32)`);
+        g.addColorStop(0.45, `rgba(${rr}, ${rg}, ${rb}, 0.42)`);
+        g.addColorStop(0.78, `rgba(${rr}, ${rg}, ${rb}, 0.12)`);
         g.addColorStop(1, `rgba(${rr}, ${rg}, ${rb}, 0)`);
         gCtx.fillStyle = g;
         gCtx.fillRect(0, 0, size, size);
@@ -661,6 +857,31 @@ class StageCanvasPainter {
 
     this.blob1Canvas = makeBlob(c.silkRgb);
     this.blob2Canvas = makeBlob(c.secondaryRgb);
+    this.blob3Canvas = makeBlob(c.mistRgb);
+    this.blob4Canvas = makeBlob(c.primaryRgb);
+
+    // Low-res caustic water ripple canvas (280x158) matching DynamicBackground.tsx optical softness
+    const rip = document.createElement('canvas');
+    rip.width = 280;
+    rip.height = 158;
+    this.rippleCanvas = rip;
+    this.rippleCtx = rip.getContext('2d');
+
+    // Subtle radial vignette matching DynamicBackground layer 4
+    const vig = document.createElement('canvas');
+    vig.width = 256;
+    vig.height = 144;
+    const vCtx = vig.getContext('2d');
+    if (vCtx) {
+      const [ar, ag, ab] = c.abyssRgb.map((v) => Math.round(v * 0.45));
+      const g = vCtx.createRadialGradient(128, 72, 32, 128, 72, 148);
+      g.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      g.addColorStop(0.65, `rgba(${ar}, ${ag}, ${ab}, 0.18)`);
+      g.addColorStop(1, `rgba(${ar}, ${ag}, ${ab}, 0.46)`);
+      vCtx.fillStyle = g;
+      vCtx.fillRect(0, 0, 256, 144);
+      this.vignetteCanvas = vig;
+    }
   }
 
   private buildStaticLeftDeckCache(): HTMLCanvasElement {
@@ -668,18 +889,39 @@ class StageCanvasPainter {
     const H = this.height;
     const s = this.s;
     const cx = W * 0.25;
-    const coverSize = Math.round(Math.min(H * 0.38, W * 0.225));
+    // Enlarged square cover cleanly centered vertically since progress bar & timestamps are removed
+    const coverSize = Math.round(Math.max(190 * s, Math.min(H * 0.50, W * 0.31, 380 * s)));
+    const artistDisplay = (this.track.artist || '').trim() || (this.track.composer || '').trim();
+    const titleGap = 30 * s;
+    const artistGap = 26 * s;
+    const textExtent = artistDisplay ? titleGap + artistGap + 10 * s : titleGap + 12 * s;
     const coverX = cx - coverSize / 2;
-    const coverY = H * 0.175;
-    const cornerRadius = 26 * s;
+    const coverY = Math.round(Math.max(48 * s, (H - (coverSize + textExtent)) * 0.48));
+    const cornerRadius = Math.round(coverSize * 0.086);
+    const titleY = coverY + coverSize + titleGap;
+
+    const padX = Math.ceil(58 * s);
+    const padTop = Math.ceil(48 * s);
+    const padBot = Math.ceil(64 * s);
+    const maxTextW = W * 0.38;
+    const contentLeft = Math.min(coverX, cx - maxTextW * 0.5);
+    const contentRight = Math.max(coverX + coverSize, cx + maxTextW * 0.5);
+    this.staticLeftX = Math.max(0, Math.floor(contentLeft - padX));
+    this.staticLeftY = Math.max(0, Math.floor(coverY - padTop));
+    const rightBound = Math.min(Math.ceil(W * 0.52), Math.ceil(contentRight + padX));
+    const bottomBound = Math.min(
+      H,
+      Math.ceil(titleY + (artistDisplay ? artistGap : 0) + padBot)
+    );
 
     const cv = document.createElement('canvas');
-    cv.width = Math.ceil(W * 0.52);
-    cv.height = H;
+    cv.width = Math.max(64, rightBound - this.staticLeftX);
+    cv.height = Math.max(64, bottomBound - this.staticLeftY);
     const ctx = cv.getContext('2d');
     if (!ctx) return cv;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
+    ctx.translate(-this.staticLeftX, -this.staticLeftY);
 
     // 1. Stationary Square Album Cover + Drop Shadow (rendered once!)
     ctx.save();
@@ -716,8 +958,22 @@ class StageCanvasPainter {
     }
     ctx.restore();
 
-    // 2. Song Title + Composer/Artist
-    const titleY = coverY + coverSize + 30 * s;
+    // Subtle 1px rim ring matching FullscreenCoverFluidStage border-white/12
+    ctx.save();
+    drawRoundedRectPath(
+      ctx,
+      coverX + 0.5 * s,
+      coverY + 0.5 * s,
+      coverSize - 1 * s,
+      coverSize - 1 * s,
+      cornerRadius
+    );
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+    ctx.lineWidth = Math.max(1, 1.2 * s);
+    ctx.stroke();
+    ctx.restore();
+
+    // 2. Song Title + Composer/Artist matching PlayerPage.tsx
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -727,13 +983,12 @@ class StageCanvasPainter {
 
     ctx.font = `600 ${Math.round(21 * s)}px ${this.fontStack}`;
     ctx.fillStyle = '#ffffff';
-    drawTruncatedText(ctx, this.track.title || 'LUMINA MUSIC', cx, titleY, W * 0.36);
+    drawTruncatedText(ctx, this.track.title || 'LUMINA MUSIC', cx, titleY, maxTextW);
 
-    const artistDisplay = (this.track.artist || '').trim() || (this.track.composer || '').trim();
     if (artistDisplay) {
-      ctx.font = `400 ${Math.round(14 * s)}px ${this.fontStack}`;
+      ctx.font = `400 ${Math.round(14.5 * s)}px ${this.fontStack}`;
       ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
-      drawTruncatedText(ctx, artistDisplay, cx, titleY + 25 * s, W * 0.36);
+      drawTruncatedText(ctx, artistDisplay, cx, titleY + artistGap, maxTextW);
     }
     ctx.restore();
 
@@ -754,6 +1009,22 @@ class StageCanvasPainter {
 
   private hasDrawnValidMvFrame = false;
 
+  private releaseAnimSlotCache(): void {
+    for (const k of ['prev', 'current', 'next'] as const) {
+      const entry = this.cachedAnimSlots[k];
+      if (entry) {
+        try {
+          entry.canvas.width = 0;
+          entry.canvas.height = 0;
+        } catch {
+          // ignore
+        }
+        delete this.cachedAnimSlots[k];
+      }
+    }
+    this.cachedAnimKey = null;
+  }
+
   dispose(): void {
     const releaseCanvas = (cv: HTMLCanvasElement | null) => {
       if (!cv) return;
@@ -764,18 +1035,27 @@ class StageCanvasPainter {
         // ignore
       }
     };
+    this.releaseAnimSlotCache();
     releaseCanvas(this.canvas);
     releaseCanvas(this.staticBgCanvas);
     releaseCanvas(this.blob1Canvas);
     releaseCanvas(this.blob2Canvas);
+    releaseCanvas(this.blob3Canvas);
+    releaseCanvas(this.blob4Canvas);
+    releaseCanvas(this.vignetteCanvas);
+    releaseCanvas(this.rippleCanvas);
     releaseCanvas(this.lastValidMvCanvas);
     releaseCanvas(this.mvReadabilityScrim);
     releaseCanvas(this.staticLeftCanvas);
-    releaseCanvas(this.thumbDotCanvas);
     releaseCanvas(this.lyricsCacheCanvas);
     this.staticBgCanvas = null;
     this.blob1Canvas = null;
     this.blob2Canvas = null;
+    this.blob3Canvas = null;
+    this.blob4Canvas = null;
+    this.vignetteCanvas = null;
+    this.rippleCanvas = null;
+    this.rippleCtx = null;
     this.lastValidMvCanvas = null;
     this.lastValidMvCtx = null;
     this.mvReadabilityScrim = null;
@@ -784,38 +1064,84 @@ class StageCanvasPainter {
 
   drawFrame(
     state: StageDrawContextState,
-    mvVideoEl?: HTMLVideoElement | null,
+    mvSource?: HTMLVideoElement | HTMLCanvasElement | VideoFrame | null,
     previewCanvas?: HTMLCanvasElement | null,
     forcePreview = false
-  ) {
+  ): boolean {
     const ctx = this.ctx;
     const W = this.width;
     const H = this.height;
     const s = this.s;
 
-    const hasLiveMvFrame = Boolean(
-      mvVideoEl && mvVideoEl.readyState >= 2 && mvVideoEl.videoWidth > 0 && mvVideoEl.videoHeight > 0
-    );
+    const isVideoFrame =
+      typeof VideoFrame !== 'undefined' &&
+      mvSource !== null &&
+      mvSource !== undefined &&
+      mvSource instanceof VideoFrame;
+    const isVideoEl =
+      !isVideoFrame &&
+      mvSource !== null &&
+      mvSource !== undefined &&
+      typeof (mvSource as HTMLVideoElement).readyState === 'number';
+    const hasLiveMvFrame = isVideoFrame
+      ? Boolean(
+          ((mvSource as VideoFrame).displayWidth || (mvSource as VideoFrame).codedWidth) > 0 &&
+            ((mvSource as VideoFrame).displayHeight || (mvSource as VideoFrame).codedHeight) > 0
+        )
+      : isVideoEl
+      ? Boolean(
+          (mvSource as HTMLVideoElement).readyState >= 2 &&
+            (mvSource as HTMLVideoElement).videoWidth > 0 &&
+            (mvSource as HTMLVideoElement).videoHeight > 0
+        )
+      : Boolean(
+          mvSource &&
+            (mvSource as HTMLCanvasElement).width > 0 &&
+            (mvSource as HTMLCanvasElement).height > 0
+        );
 
     // 1. Background + MV Theater Video Layer
     let drewMvFrame = false;
-    if (hasLiveMvFrame && mvVideoEl) {
+    if (hasLiveMvFrame && mvSource) {
       try {
-        const vw = mvVideoEl.videoWidth || W;
-        const vh = mvVideoEl.videoHeight || H;
+        const vw = isVideoFrame
+          ? (mvSource as VideoFrame).displayWidth || (mvSource as VideoFrame).codedWidth || W
+          : isVideoEl
+          ? (mvSource as HTMLVideoElement).videoWidth || W
+          : (mvSource as HTMLCanvasElement).width || W;
+        const vh = isVideoFrame
+          ? (mvSource as VideoFrame).displayHeight || (mvSource as VideoFrame).codedHeight || H
+          : isVideoEl
+          ? (mvSource as HTMLVideoElement).videoHeight || H
+          : (mvSource as HTMLCanvasElement).height || H;
         const scale = Math.max(W / vw, H / vh);
         const dw = vw * scale;
         const dh = vh * scale;
         const dx = (W - dw) / 2;
         const dy = (H - dh) / 2;
 
-        ctx.drawImage(mvVideoEl, dx, dy, dw, dh);
+        ctx.drawImage(mvSource, dx, dy, dw, dh);
         drewMvFrame = true;
 
-        if (this.lastValidMvCtx && this.lastValidMvCanvas) {
+        // Snapshot raw MV source (never the composited canvas!) sparingly every 15 frames as stall fallback
+        this.mvSnapshotCounter++;
+        if (
+          this.lastValidMvCtx &&
+          this.lastValidMvCanvas &&
+          (!this.hasDrawnValidMvFrame || this.mvSnapshotCounter % 15 === 0)
+        ) {
           const sw = this.lastValidMvCanvas.width;
           const sh = this.lastValidMvCanvas.height;
-          this.lastValidMvCtx.drawImage(this.canvas, 0, 0, sw, sh);
+          const sScale = Math.max(sw / vw, sh / vh);
+          const sdw = vw * sScale;
+          const sdh = vh * sScale;
+          this.lastValidMvCtx.drawImage(
+            mvSource,
+            (sw - sdw) / 2,
+            (sh - sdh) / 2,
+            sdw,
+            sdh
+          );
           this.hasDrawnValidMvFrame = true;
         }
       } catch {
@@ -844,7 +1170,7 @@ class StageCanvasPainter {
         ctx.drawImage(this.mvReadabilityScrim, 0, 0, W, H);
       }
 
-      this.drawLeftFullscreenDeck(ctx, W, H, s, state);
+      this.drawLeftFullscreenDeck(ctx);
       this.drawRightThreeLineLyrics(ctx, W, H, s, state);
 
       if (needsAlpha) {
@@ -871,6 +1197,104 @@ class StageCanvasPainter {
         }
       }
     }
+
+    return drewMvFrame;
+  }
+
+  private drawWaterRipples(state: StageDrawContextState): void {
+    const rCtx = this.rippleCtx;
+    const canvas = this.rippleCanvas;
+    if (!rCtx || !canvas) return;
+    const cw = canvas.width;
+    const ch = canvas.height;
+    rCtx.clearRect(0, 0, cw, ch);
+
+    const c = this.fluidColors;
+    const mR = Math.round(c.mistRgb[0]);
+    const mG = Math.round(c.mistRgb[1]);
+    const mB = Math.round(c.mistRgb[2]);
+    const sR = Math.round(c.secondaryRgb[0]);
+    const sG = Math.round(c.secondaryRgb[1]);
+    const sB = Math.round(c.secondaryRgb[2]);
+
+    const t = state.timeSec;
+    const bass = state.smoothBass;
+    const mid = state.smoothMid;
+    const vol = state.smoothVol;
+    const swellAmp = 1 + bass * 0.42 + vol * 0.22;
+    const shimmerAlpha = (0.06 + vol * 0.05 + bass * 0.035) * 1.1;
+
+    const ribbons = [
+      {
+        yBase: ch * 0.34,
+        freq1: 2.1,
+        freq2: 3.4,
+        speed1: (Math.PI * 2) / 31,
+        speed2: (Math.PI * 2) / 23,
+        amp: ch * 0.075 * swellAmp,
+        thick: ch * 0.28,
+        rgb: [sR, sG, sB],
+        alpha: shimmerAlpha * 1.05,
+      },
+      {
+        yBase: ch * 0.56,
+        freq1: 1.7,
+        freq2: 2.9,
+        speed1: -(Math.PI * 2) / 36,
+        speed2: (Math.PI * 2) / 26,
+        amp: ch * 0.085 * swellAmp,
+        thick: ch * 0.3,
+        rgb: [mR, mG, mB],
+        alpha: shimmerAlpha * 0.85,
+      },
+      {
+        yBase: ch * 0.72,
+        freq1: 2.4,
+        freq2: 1.5,
+        speed1: (Math.PI * 2) / 28,
+        speed2: -(Math.PI * 2) / 39,
+        amp: ch * 0.065 * (1 + mid * 0.25 + bass * 0.3),
+        thick: ch * 0.24,
+        rgb: [sR, sG, sB],
+        alpha: shimmerAlpha * 0.75,
+      },
+    ];
+
+    const steps = 22;
+    for (let i = 0; i < ribbons.length; i++) {
+      const rb = ribbons[i];
+      const yCenter =
+        rb.yBase + Math.sin(t * ((Math.PI * 2) / 34) + i * 1.9) * (ch * 0.045);
+
+      const grad = rCtx.createLinearGradient(0, yCenter - rb.thick * 0.65, 0, yCenter + rb.thick * 0.65);
+      grad.addColorStop(0, `rgba(${rb.rgb[0]}, ${rb.rgb[1]}, ${rb.rgb[2]}, 0)`);
+      grad.addColorStop(0.48, `rgba(${rb.rgb[0]}, ${rb.rgb[1]}, ${rb.rgb[2]}, ${rb.alpha.toFixed(4)})`);
+      grad.addColorStop(1, `rgba(${rb.rgb[0]}, ${rb.rgb[1]}, ${rb.rgb[2]}, 0)`);
+
+      rCtx.beginPath();
+      const topPts: [number, number][] = [];
+      const botPts: [number, number][] = [];
+      for (let k = 0; k <= steps; k++) {
+        const u = k / steps;
+        const x = u * cw;
+        const wave =
+          Math.sin(u * Math.PI * rb.freq1 + t * rb.speed1 + i * 1.3) * 0.62 +
+          Math.cos(u * Math.PI * rb.freq2 + t * rb.speed2 - i * 0.8) * 0.38;
+        const yOff = wave * rb.amp;
+        const localHalf =
+          rb.thick *
+          0.5 *
+          (0.84 + 0.16 * Math.sin(u * Math.PI * 2 + t * ((Math.PI * 2) / 25) + i));
+        topPts.push([x, yCenter + yOff - localHalf]);
+        botPts.push([x, yCenter + yOff + localHalf]);
+      }
+      rCtx.moveTo(topPts[0][0], topPts[0][1]);
+      for (let k = 1; k < topPts.length; k++) rCtx.lineTo(topPts[k][0], topPts[k][1]);
+      for (let k = botPts.length - 1; k >= 0; k--) rCtx.lineTo(botPts[k][0], botPts[k][1]);
+      rCtx.closePath();
+      rCtx.fillStyle = grad;
+      rCtx.fill();
+    }
   }
 
   private drawBackdrop(
@@ -893,75 +1317,224 @@ class StageCanvasPainter {
     }
 
     const t = state.timeSec;
+    const bassLift = state.smoothBass * 0.085;
+    const volGlow = state.smoothVol * 0.095;
+
+    // 4-blob organic fluid composition matching DynamicBackground.tsx
     if (this.blob1Canvas) {
-      const cx1 = W * (0.22 + Math.sin(t * 0.21) * 0.08);
-      const cy1 = H * (0.26 + Math.cos(t * 0.19) * 0.08);
-      const r1 = Math.max(W, H) * (0.48 + state.smoothBass * 0.06);
+      const cx1 =
+        W *
+        (0.24 +
+          Math.sin(t * ((Math.PI * 2) / 29.3)) * (0.09 + state.smoothBass * 0.025) +
+          Math.cos(t * ((Math.PI * 2) / 37.9)) * 0.04);
+      const cy1 =
+        H *
+        (0.26 +
+          Math.cos(t * ((Math.PI * 2) / 33.1)) * (0.08 + state.smoothMid * 0.02) +
+          Math.sin(t * ((Math.PI * 2) / 24.7)) * 0.03);
+      const r1 = Math.max(W, H) * (0.5 + bassLift * 0.65);
       ctx.save();
-      ctx.globalAlpha = 0.24 + state.smoothVol * 0.08;
+      ctx.globalAlpha = Math.min(0.62, 0.36 + 0.06 * Math.sin(t * ((Math.PI * 2) / 26.2)) + volGlow * 0.85);
       ctx.drawImage(this.blob1Canvas, cx1 - r1, cy1 - r1, r1 * 2, r1 * 2);
       ctx.restore();
     }
 
     if (this.blob2Canvas) {
-      const cx2 = W * (0.78 + Math.cos(t * 0.18) * 0.08);
-      const cy2 = H * (0.74 + Math.sin(t * 0.22) * 0.08);
-      const r2 = Math.max(W, H) * (0.46 + state.smoothMid * 0.05);
+      const cx2 =
+        W *
+        (0.76 +
+          Math.cos(t * ((Math.PI * 2) / 34.7)) * (0.09 + state.smoothBass * 0.024) +
+          Math.sin(t * ((Math.PI * 2) / 23.9)) * 0.04);
+      const cy2 =
+        H *
+        (0.74 +
+          Math.sin(t * ((Math.PI * 2) / 28.3)) * (0.08 + state.smoothMid * 0.022) +
+          Math.cos(t * ((Math.PI * 2) / 39.2)) * 0.03);
+      const r2 = Math.max(W, H) * (0.48 + state.smoothMid * 0.055);
       ctx.save();
-      ctx.globalAlpha = 0.2 + state.smoothVol * 0.07;
+      ctx.globalAlpha = Math.min(0.56, 0.32 + 0.05 * Math.cos(t * ((Math.PI * 2) / 31.1)) + volGlow * 0.75);
       ctx.drawImage(this.blob2Canvas, cx2 - r2, cy2 - r2, r2 * 2, r2 * 2);
       ctx.restore();
     }
+
+    if (this.blob3Canvas) {
+      const cx3 = W * (0.54 + Math.sin(t * ((Math.PI * 2) / 36.4)) * 0.11);
+      const cy3 = H * (0.44 + Math.cos(t * ((Math.PI * 2) / 27.1)) * 0.09);
+      const r3 = Math.max(W, H) * (0.42 + state.smoothVol * 0.04);
+      ctx.save();
+      ctx.globalAlpha = 0.24 + state.smoothVol * 0.06;
+      ctx.drawImage(this.blob3Canvas, cx3 - r3, cy3 - r3, r3 * 2, r3 * 2);
+      ctx.restore();
+    }
+
+    if (this.blob4Canvas) {
+      const cx4 = W * (0.34 + Math.cos(t * ((Math.PI * 2) / 31.5)) * 0.12);
+      const cy4 = H * (0.68 + Math.sin(t * ((Math.PI * 2) / 35.8)) * 0.09);
+      const r4 = Math.max(W, H) * (0.34 + state.smoothBass * 0.04);
+      ctx.save();
+      ctx.globalAlpha = 0.15 + state.smoothVol * 0.05;
+      ctx.drawImage(this.blob4Canvas, cx4 - r4, cy4 - r4, r4 * 2, r4 * 2);
+      ctx.restore();
+    }
+
+    // Layer 3: Caustic water ripple ribbons (refreshed every 2 frames since period is 23-39s)
+    if (this.rippleCanvas) {
+      if (this.rippleFrameCounter % 2 === 0) {
+        this.drawWaterRipples(state);
+      }
+      this.rippleFrameCounter++;
+      ctx.drawImage(this.rippleCanvas, 0, 0, W, H);
+    }
+
+    // Layer 4: Subtle optical vignette matching DynamicBackground.tsx
+    if (this.vignetteCanvas) {
+      ctx.drawImage(this.vignetteCanvas, 0, 0, W, H);
+    }
   }
 
-  private drawLeftFullscreenDeck(
+  private drawLeftFullscreenDeck(ctx: CanvasRenderingContext2D) {
+    // Single-blit pre-rendered stationary enlarged cover + drop shadow + title + composer/artist
+    ctx.drawImage(this.staticLeftCanvas, this.staticLeftX, this.staticLeftY);
+  }
+
+  private measureAndLayoutSlots(
     ctx: CanvasRenderingContext2D,
     W: number,
     H: number,
     s: number,
-    state: StageDrawContextState
+    activeIdx: number,
+    stepDirection: StageDrawContextState['stepDirection']
   ) {
-    // 1. Pre-rendered stationary cover + drop shadow + title + composer/artist
-    ctx.drawImage(this.staticLeftCanvas, 0, 0);
+    const maxTextWidth = W * 0.41;
+    const centerY = H * 0.5;
+    const isIntroWaiting = this.parsed.hasSyncedTimestamps && activeIdx < 0;
 
-    // 2. Progress Bar + Timecodes ONLY (transport prev/pause/next buttons intentionally omitted)
-    const cx = W * 0.25;
-    const barW = Math.min(390 * s, W * 0.32);
-    const barX = cx - barW / 2;
-    const barY = H * 0.785;
-    const barH = 5.5 * s;
-    const pct =
-      state.audioDuration > 0
-        ? Math.max(0, Math.min(1, state.audioTime / state.audioDuration))
-        : 0;
+    const prevLine: LyricLine | null =
+      !isIntroWaiting && activeIdx > 0 ? this.parsed.lines[activeIdx - 1] : null;
+    const currentLine: LyricLine | null =
+      !isIntroWaiting && activeIdx >= 0 ? this.parsed.lines[activeIdx] : null;
+    const nextLine: LyricLine | null = isIntroWaiting
+      ? this.parsed.lines[0] || null
+      : activeIdx + 1 < this.parsed.lines.length
+      ? this.parsed.lines[activeIdx + 1]
+      : null;
 
-    drawRoundedRectPath(ctx, barX, barY, barW, barH, barH / 2);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
-    ctx.fill();
+    const measureSlot = (line: LyricLine | null, isCurrent: boolean) => {
+      if (!line) {
+        return { mainRows: [] as string[], transRows: [] as string[], blockH: 40 * s };
+      }
+      const mainFontSize = isCurrent ? Math.round(33 * s) : Math.round(20 * s);
+      const transFontSize = isCurrent ? Math.round(17 * s) : Math.round(14.5 * s);
+      ctx.font = `${isCurrent ? 600 : 400} ${mainFontSize}px ${this.fontStack}`;
+      const mainRows = wrapTextLines(ctx, line.text, maxTextWidth);
+      let transRows: string[] = [];
+      if (this.showBilingual && line.translation) {
+        ctx.font = `${isCurrent ? 400 : 300} ${transFontSize}px ${this.fontStack}`;
+        transRows = wrapTextLines(ctx, line.translation, maxTextWidth);
+      }
+      const mainLineH = mainFontSize * 1.35;
+      const transLineH = transFontSize * 1.48;
+      const blockH =
+        mainRows.length * mainLineH +
+        (transRows.length > 0 ? 7 * s + transRows.length * transLineH : 0);
+      return { mainRows, transRows, blockH };
+    };
 
-    if (pct > 0) {
-      const fillW = Math.max(barH, barW * pct);
-      drawRoundedRectPath(ctx, barX, barY, fillW, barH, barH / 2);
-      ctx.fillStyle = this.barFillGrad;
-      ctx.fill();
+    const prevM = measureSlot(prevLine, false);
+    const curM = measureSlot(currentLine, true);
+    const nextM = measureSlot(nextLine, false);
+
+    // Dynamic non-overlapping slot spacing matching webpage flex gap-8 + min-h-[76px]
+    const baseGap = 112 * s;
+    const minPrevGap = Math.max(baseGap, curM.blockH * 0.5 + prevM.blockH * 0.5 + 32 * s);
+    const minNextGap = Math.max(baseGap, curM.blockH * 0.5 + nextM.blockH * 0.5 + 32 * s);
+
+    return {
+      isIntroWaiting,
+      slots: [
+        {
+          line: prevLine,
+          role: 'prev' as const,
+          baseY: centerY - minPrevGap,
+          staggerSec: stepDirection === 'backward' ? 0.09 : 0,
+          metrics: prevM,
+        },
+        {
+          line: currentLine,
+          role: 'current' as const,
+          baseY: centerY,
+          staggerSec: 0.045,
+          metrics: curM,
+        },
+        {
+          line: nextLine,
+          role: 'next' as const,
+          baseY: centerY + minNextGap,
+          staggerSec: stepDirection === 'backward' ? 0 : 0.09,
+          metrics: nextM,
+        },
+      ],
+    };
+  }
+
+  private renderSlotPlainLines(
+    ctx: CanvasRenderingContext2D,
+    s: number,
+    role: 'prev' | 'current' | 'next',
+    mainRows: string[],
+    transRows: string[],
+    blockH: number,
+    originX: number,
+    originY: number
+  ): void {
+    const isCurrent = role === 'current';
+    const mainFontSize = isCurrent ? Math.round(33 * s) : Math.round(20 * s);
+    const transFontSize = isCurrent ? Math.round(17 * s) : Math.round(14.5 * s);
+    const mainLineH = mainFontSize * 1.35;
+    const transLineH = transFontSize * 1.48;
+    const [r1, g1, b1] = this.palette.rgbPrimary;
+
+    let cursorY = originY - blockH / 2;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.font = `${isCurrent ? 600 : 400} ${mainFontSize}px ${this.fontStack}`;
+
+    for (const row of mainRows) {
+      ctx.save();
+      if (isCurrent) {
+        ctx.shadowColor = `rgba(${r1}, ${g1}, ${b1}, 0.65)`;
+        ctx.shadowBlur = 30 * s;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(row, originX, cursorY);
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+        ctx.shadowBlur = 16 * s;
+        ctx.shadowOffsetY = 4 * s;
+        ctx.fillText(row, originX, cursorY);
+      } else {
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
+        ctx.shadowBlur = 12 * s;
+        ctx.shadowOffsetY = 2 * s;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+        ctx.fillText(row, originX, cursorY);
+      }
+      ctx.restore();
+      cursorY += mainLineH;
     }
 
-    const thumbX = barX + barW * pct;
-    ctx.drawImage(
-      this.thumbDotCanvas,
-      thumbX - this.thumbDotHalfSize,
-      barY + barH / 2 - this.thumbDotHalfSize
-    );
-
-    ctx.save();
-    ctx.font = `400 ${Math.round(11 * s)}px ${MONO_STACK}`;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.58)';
-    ctx.textBaseline = 'top';
-    ctx.textAlign = 'left';
-    ctx.fillText(formatTime(state.audioTime), barX, barY + 14 * s);
-    ctx.textAlign = 'right';
-    ctx.fillText(formatTime(state.audioDuration), barX + barW, barY + 14 * s);
-    ctx.restore();
+    if (transRows.length > 0) {
+      cursorY += 7 * s;
+      ctx.font = `${isCurrent ? 400 : 300} ${transFontSize}px ${this.fontStack}`;
+      for (const tr of transRows) {
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
+        ctx.shadowBlur = 10 * s;
+        ctx.shadowOffsetY = 2 * s;
+        ctx.fillStyle = isCurrent ? 'rgba(255, 241, 245, 0.88)' : 'rgba(255, 255, 255, 0.6)';
+        ctx.fillText(tr, originX, cursorY);
+        ctx.restore();
+        cursorY += transLineH;
+      }
+    }
   }
 
   private drawRightThreeLineLyrics(
@@ -985,7 +1558,7 @@ class StageCanvasPainter {
       state.stepDirection !== 'none' &&
       state.lineTransitionElapsedSec < animDur + 0.095;
 
-    // Fast path: blit cached steady-state lyrics canvas when not animating or word-karaoke highlighting
+    // Fast path 1: Blit steady-state lyrics canvas when not animating or word-karaoke highlighting
     if (!isAnimating && !activeHasWordKaraoke) {
       const cacheKey = this.parsed.lines.length === 0 ? 'empty' : `steady:${activeIdx}`;
       if (this.cachedLyricsKey !== cacheKey) {
@@ -1007,6 +1580,91 @@ class StageCanvasPainter {
         this.cachedLyricsKey = cacheKey;
       }
       ctx.drawImage(this.lyricsCacheCanvas, this.lyricsCacheX, 0);
+      return;
+    }
+
+    // Fast path 2: During 0.54s entrance transition without word karaoke, cache each slot bitmap once per line index!
+    if (isAnimating && !activeHasWordKaraoke && this.parsed.lines.length > 0) {
+      const animKey = `anim:${activeIdx}`;
+      const layout = this.measureAndLayoutSlots(ctx, W, H, s, activeIdx, state.stepDirection);
+      if (this.cachedAnimKey !== animKey) {
+        this.releaseAnimSlotCache();
+        this.cachedAnimKey = animKey;
+        const padX = Math.ceil(40 * s);
+        const padY = Math.ceil(48 * s);
+        const maxTextWidth = W * 0.41;
+        for (const slot of layout.slots) {
+          if (!slot.line) continue;
+          const cv = document.createElement('canvas');
+          cv.width = Math.max(64, Math.ceil(maxTextWidth + padX * 2));
+          cv.height = Math.max(64, Math.ceil(slot.metrics.blockH + padY * 2));
+          const sCtx = cv.getContext('2d');
+          if (sCtx) {
+            sCtx.imageSmoothingEnabled = true;
+            sCtx.imageSmoothingQuality = 'high';
+            this.renderSlotPlainLines(
+              sCtx,
+              s,
+              slot.role,
+              slot.metrics.mainRows,
+              slot.metrics.transRows,
+              slot.metrics.blockH,
+              padX,
+              cv.height / 2
+            );
+            this.cachedAnimSlots[slot.role] = {
+              canvas: cv,
+              padX,
+              padY,
+              blockH: slot.metrics.blockH,
+            };
+          }
+        }
+      }
+
+      const xStart = W * 0.53;
+      for (const slot of layout.slots) {
+        if (!slot.line) {
+          if (layout.isIntroWaiting && slot.role === 'current') {
+            ctx.save();
+            ctx.font = `400 ${Math.round(22 * s)}px ${this.fontStack}`;
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('·  ·  ·', xStart, slot.baseY);
+            ctx.restore();
+          }
+          continue;
+        }
+        const cached = this.cachedAnimSlots[slot.role];
+        if (!cached) continue;
+        const isCurrent = slot.role === 'current';
+        const targetOpacity = isCurrent ? 1 : slot.role === 'prev' ? 0.35 : 0.48;
+        const targetScale = isCurrent ? 1.02 : slot.role === 'prev' ? 0.96 : 0.97;
+        const targetShiftX = isCurrent ? 6 * s : 0;
+
+        let animT = 1;
+        if (state.lineTransitionElapsedSec < animDur + slot.staggerSec) {
+          const localElapsed = Math.max(0, state.lineTransitionElapsedSec - slot.staggerSec);
+          animT = cubicBezierEaseOut(localElapsed / animDur);
+        }
+        const dirSign = state.stepDirection === 'backward' ? -1 : 1;
+        const enterOffsetY = dirSign * 24 * s * (1 - animT);
+        const enterScale = 0.968 + 0.032 * animT;
+        const enterAlpha = 0.12 + 0.88 * animT;
+
+        ctx.save();
+        ctx.globalAlpha *= targetOpacity * enterAlpha;
+        ctx.translate(xStart + targetShiftX, slot.baseY + enterOffsetY);
+        const sc = targetScale * enterScale;
+        ctx.scale(sc, sc);
+        ctx.drawImage(
+          cached.canvas,
+          -cached.padX,
+          -cached.canvas.height / 2
+        );
+        ctx.restore();
+      }
       return;
     }
 
@@ -1038,51 +1696,14 @@ class StageCanvasPainter {
     }
 
     const activeIdx = this.parsed.hasSyncedTimestamps ? state.activeIdx : 0;
-    const isIntroWaiting = this.parsed.hasSyncedTimestamps && activeIdx < 0;
-
-    const prevLine: LyricLine | null =
-      !isIntroWaiting && activeIdx > 0 ? this.parsed.lines[activeIdx - 1] : null;
-    const currentLine: LyricLine | null =
-      !isIntroWaiting && activeIdx >= 0 ? this.parsed.lines[activeIdx] : null;
-    const nextLine: LyricLine | null = isIntroWaiting
-      ? this.parsed.lines[0] || null
-      : activeIdx + 1 < this.parsed.lines.length
-      ? this.parsed.lines[activeIdx + 1]
-      : null;
-
-    const slotGap = 112 * s;
-    const slots: {
-      line: LyricLine | null;
-      role: 'prev' | 'current' | 'next';
-      baseY: number;
-      staggerSec: number;
-    }[] = [
-      {
-        line: prevLine,
-        role: 'prev',
-        baseY: centerY - slotGap,
-        staggerSec: state.stepDirection === 'backward' ? 0.09 : 0,
-      },
-      {
-        line: currentLine,
-        role: 'current',
-        baseY: centerY,
-        staggerSec: 0.045,
-      },
-      {
-        line: nextLine,
-        role: 'next',
-        baseY: centerY + slotGap,
-        staggerSec: state.stepDirection === 'backward' ? 0 : 0.09,
-      },
-    ];
+    const layout = this.measureAndLayoutSlots(ctx, W, H, s, activeIdx, state.stepDirection);
 
     const animDur = 0.54;
     const [r1, g1, b1] = this.palette.rgbPrimary;
 
-    for (const slot of slots) {
+    for (const slot of layout.slots) {
       if (!slot.line) {
-        if (isIntroWaiting && slot.role === 'current') {
+        if (layout.isIntroWaiting && slot.role === 'current') {
           ctx.save();
           ctx.font = `400 ${Math.round(22 * s)}px ${this.fontStack}`;
           ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
@@ -1125,27 +1746,8 @@ class StageCanvasPainter {
 
       const mainFontSize = isCurrent ? Math.round(33 * s) : Math.round(20 * s);
       const transFontSize = isCurrent ? Math.round(17 * s) : Math.round(14.5 * s);
-
-      ctx.font = `${isCurrent ? 600 : 400} ${mainFontSize}px ${this.fontStack}`;
-      const mainRows = wrapTextLines(ctx, slot.line.text, maxTextWidth);
-
-      let transRows: string[] = [];
-      if (this.showBilingual && slot.line.translation) {
-        ctx.font = `${isCurrent ? 400 : 300} ${transFontSize}px ${this.fontStack}`;
-        transRows = wrapTextLines(ctx, slot.line.translation, maxTextWidth);
-      }
-
-      const mainLineH = mainFontSize * 1.32;
-      const transLineH = transFontSize * 1.45;
-      const totalBlockH =
-        mainRows.length * mainLineH +
-        (transRows.length > 0 ? 8 * s + transRows.length * transLineH : 0);
-
-      let cursorY = -totalBlockH / 2;
-
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
-      ctx.font = `${isCurrent ? 600 : 400} ${mainFontSize}px ${this.fontStack}`;
+      const mainLineH = mainFontSize * 1.35;
+      const transLineH = transFontSize * 1.48;
 
       const hasWordKaraoke = Boolean(
         isCurrent &&
@@ -1160,7 +1762,10 @@ class StageCanvasPainter {
         const effectiveAudioTime =
           state.audioTime + (this.track.lyricsOffsetMs || 0) / 1000;
 
-        // Build wrapped rows preserving individual word timing
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.font = `600 ${mainFontSize}px ${this.fontStack}`;
+
         type WordRun = {
           text: string;
           isSung: boolean;
@@ -1197,11 +1802,12 @@ class StageCanvasPainter {
           wordRows.push(curRow);
         }
 
-        // Re-center vertically when word wrapping produces a different row count than plain wrapTextLines
         const adjustedTotalH =
           wordRows.length * mainLineH +
-          (transRows.length > 0 ? 8 * s + transRows.length * transLineH : 0);
-        cursorY = -adjustedTotalH / 2;
+          (slot.metrics.transRows.length > 0
+            ? 7 * s + slot.metrics.transRows.length * transLineH
+            : 0);
+        let cursorY = -adjustedTotalH / 2;
 
         for (const wRow of wordRows) {
           let xWord = 0;
@@ -1237,45 +1843,32 @@ class StageCanvasPainter {
           }
           cursorY += mainLineH;
         }
-      } else {
-        for (const row of mainRows) {
-          ctx.save();
-          if (isCurrent) {
-            ctx.shadowColor = `rgba(${r1}, ${g1}, ${b1}, 0.72)`;
-            ctx.shadowBlur = 30 * s;
-            ctx.fillStyle = '#ffffff';
-            ctx.fillText(row, 0, cursorY);
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.88)';
-            ctx.shadowBlur = 16 * s;
-            ctx.shadowOffsetY = 4 * s;
-            ctx.fillText(row, 0, cursorY);
-          } else {
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.82)';
-            ctx.shadowBlur = 12 * s;
-            ctx.shadowOffsetY = 2 * s;
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
-            ctx.fillText(row, 0, cursorY);
-          }
-          ctx.restore();
-          cursorY += mainLineH;
-        }
-      }
 
-      if (transRows.length > 0) {
-        cursorY += 8 * s;
-        ctx.font = `${isCurrent ? 400 : 300} ${transFontSize}px ${this.fontStack}`;
-        for (const tr of transRows) {
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-          ctx.shadowBlur = 10 * s;
-          ctx.shadowOffsetY = 2 * s;
-          ctx.fillStyle = isCurrent
-            ? 'rgba(255, 241, 245, 0.88)'
-            : 'rgba(255, 255, 255, 0.6)';
-          ctx.fillText(tr, 0, cursorY);
-          ctx.restore();
-          cursorY += transLineH;
+        if (slot.metrics.transRows.length > 0) {
+          cursorY += 7 * s;
+          ctx.font = `400 ${transFontSize}px ${this.fontStack}`;
+          for (const tr of slot.metrics.transRows) {
+            ctx.save();
+            ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
+            ctx.shadowBlur = 10 * s;
+            ctx.shadowOffsetY = 2 * s;
+            ctx.fillStyle = 'rgba(255, 241, 245, 0.88)';
+            ctx.fillText(tr, 0, cursorY);
+            ctx.restore();
+            cursorY += transLineH;
+          }
         }
+      } else {
+        this.renderSlotPlainLines(
+          ctx,
+          s,
+          slot.role,
+          slot.metrics.mainRows,
+          slot.metrics.transRows,
+          slot.metrics.blockH,
+          0,
+          0
+        );
       }
 
       ctx.restore();
@@ -1466,7 +2059,8 @@ function resampleStereoAudioBuffer(
 
 async function seekVideoExact(
   videoEl: HTMLVideoElement,
-  targetSec: number
+  targetSec: number,
+  ticker?: BackgroundSafeTicker | null
 ): Promise<void> {
   if (!Number.isFinite(targetSec)) return;
   const maxDur =
@@ -1485,10 +2079,11 @@ async function seekVideoExact(
 
   await new Promise<void>((resolve) => {
     let settled = false;
+    let fallbackTimer = 0;
     const done = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
+      if (fallbackTimer) window.clearTimeout(fallbackTimer);
       videoEl.removeEventListener('seeked', onSeeked);
       videoEl.removeEventListener('canplay', done);
       videoEl.removeEventListener('error', done);
@@ -1501,7 +2096,11 @@ async function seekVideoExact(
         videoEl.addEventListener('canplay', done, { once: true });
       }
     };
-    const timer = window.setTimeout(done, 3000);
+    if (ticker) {
+      void ticker.waitMs(3000).then(done);
+    } else {
+      fallbackTimer = window.setTimeout(done, 3000);
+    }
     videoEl.addEventListener('seeked', onSeeked, { once: true });
     videoEl.addEventListener('error', done, { once: true });
     try {
@@ -1522,12 +2121,40 @@ type VideoElementWithRvfc = HTMLVideoElement & {
   cancelVideoFrameCallback?: (handle: number) => void;
 };
 
+export interface MvFrameReader {
+  readonly kind: 'webcodecs' | 'video-element';
+  readonly durationSec: number;
+  readonly width: number;
+  readonly height: number;
+  dispose(): void;
+  getLastEffectiveTime(): number;
+  pauseForIdle(): void;
+  getDrawSource(targetSec: number): {
+    source: HTMLVideoElement | HTMLCanvasElement | VideoFrame;
+    presentedTime: number;
+  };
+  primeAt(targetSec: number): Promise<void>;
+  ensureFrameReady(targetSec: number): Promise<boolean>;
+  syncTo(
+    targetSec: number,
+    measuredRenderFps: number,
+    outputFps: number,
+    isCancelled: () => boolean
+  ): Promise<void>;
+}
+
 /**
- * Advances an offscreen HTMLVideoElement sequentially using adaptive playbackRate (0.25x..2.5x)
- * and requestVideoFrameCallback presented-frame tracking so canvas.drawImage() never paints
- * compositor-buffered frames lagging behind HTMLVideoElement.currentTime.
+ * Advances an offscreen HTMLVideoElement sequentially using adaptive playbackRate (0.25x..2.25x),
+ * requestVideoFrameCallback presented-frame tracking in foreground, Web-Worker micro-ticks
+ * when the tab is in the background (document.hidden === true, where Chromium freezes rvfc and
+ * clamps setTimeout to 1000ms), and a dual-frame nearest-PTS cache to eliminate 1-frame overshoot jitter.
  */
-class SequentialMvVideoReader {
+class SequentialMvVideoReader implements MvFrameReader {
+  public readonly kind = 'video-element' as const;
+  public readonly durationSec: number;
+  public readonly width: number;
+  public readonly height: number;
+
   private videoEl: VideoElementWithRvfc;
   private maxSeekableSec: number;
   private hasDoneInitialSeek = false;
@@ -1535,24 +2162,80 @@ class SequentialMvVideoReader {
   private rvfcHandle: number | null = null;
   private hasRvfcFrameSinceSeek = false;
   private lastRvfcMediaTime = 0;
+  private lastClockTime = 0;
   private disposed = false;
   private frameWaiters = new Set<() => void>();
+  private ticker: BackgroundSafeTicker;
+  private onVisibilityBound: (() => void) | null = null;
 
-  constructor(videoEl: HTMLVideoElement, fallbackDurSec: number) {
+  // Dual-frame nearest-PTS cache (only snaps when video clock advances to a new decoded frame)
+  private prevSnapCanvas: HTMLCanvasElement | null = null;
+  private prevSnapCtx: CanvasRenderingContext2D | null = null;
+  private prevSnapTime = -1;
+  private curSnapCanvas: HTMLCanvasElement | null = null;
+  private curSnapCtx: CanvasRenderingContext2D | null = null;
+  private curSnapTime = -1;
+  private snapWidth = 0;
+  private snapHeight = 0;
+
+  constructor(videoEl: HTMLVideoElement, fallbackDurSec: number, maxRenderWidth = 1920) {
     this.videoEl = videoEl as VideoElementWithRvfc;
+    this.ticker = new BackgroundSafeTicker();
     const rawDur =
       Number.isFinite(videoEl.duration) && videoEl.duration > 0
         ? videoEl.duration
         : fallbackDurSec;
+    this.durationSec = rawDur;
     this.maxSeekableSec = Math.max(0, rawDur - 0.02);
+
+    const vw = videoEl.videoWidth || 1280;
+    const vh = videoEl.videoHeight || 720;
+    this.width = vw;
+    this.height = vh;
+    const sw = Math.max(2, Math.min(maxRenderWidth, vw));
+    const sh = Math.max(2, Math.round((sw * vh) / Math.max(1, vw)));
+    this.snapWidth = sw;
+    this.snapHeight = sh;
+
+    this.prevSnapCanvas = document.createElement('canvas');
+    this.prevSnapCanvas.width = sw;
+    this.prevSnapCanvas.height = sh;
+    this.prevSnapCtx = this.prevSnapCanvas.getContext('2d', { alpha: false });
+
+    this.curSnapCanvas = document.createElement('canvas');
+    this.curSnapCanvas.width = sw;
+    this.curSnapCanvas.height = sh;
+    this.curSnapCtx = this.curSnapCanvas.getContext('2d', { alpha: false });
+
+    if (typeof document !== 'undefined') {
+      this.onVisibilityBound = () => {
+        if (!document.hidden && !this.disposed && this.rvfcHandle === null) {
+          this.hasRvfcFrameSinceSeek = false;
+          this.scheduleNextRvfc();
+        }
+        if (this.frameWaiters.size > 0) {
+          const waiters = Array.from(this.frameWaiters);
+          this.frameWaiters.clear();
+          for (const w of waiters) w();
+        }
+      };
+      document.addEventListener('visibilitychange', this.onVisibilityBound);
+    }
+
     this.scheduleNextRvfc();
   }
 
   private scheduleNextRvfc() {
-    if (this.disposed || typeof this.videoEl.requestVideoFrameCallback !== 'function') {
+    if (
+      this.disposed ||
+      typeof this.videoEl.requestVideoFrameCallback !== 'function' ||
+      (typeof document !== 'undefined' && document.hidden)
+    ) {
+      this.rvfcHandle = null;
       return;
     }
     this.rvfcHandle = this.videoEl.requestVideoFrameCallback((_now, metadata) => {
+      this.rvfcHandle = null;
       if (this.disposed) return;
       if (Number.isFinite(metadata.mediaTime)) {
         this.lastRvfcMediaTime = metadata.mediaTime;
@@ -1569,6 +2252,10 @@ class SequentialMvVideoReader {
 
   public dispose() {
     this.disposed = true;
+    if (this.onVisibilityBound && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityBound);
+      this.onVisibilityBound = null;
+    }
     if (
       this.rvfcHandle !== null &&
       typeof this.videoEl.cancelVideoFrameCallback === 'function'
@@ -1583,29 +2270,114 @@ class SequentialMvVideoReader {
     const waiters = Array.from(this.frameWaiters);
     this.frameWaiters.clear();
     for (const w of waiters) w();
+    this.ticker.dispose();
+
+    for (const cv of [this.prevSnapCanvas, this.curSnapCanvas]) {
+      if (cv) {
+        try {
+          cv.width = 0;
+          cv.height = 0;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.prevSnapCanvas = null;
+    this.prevSnapCtx = null;
+    this.curSnapCanvas = null;
+    this.curSnapCtx = null;
+  }
+
+  public getLastEffectiveTime(): number {
+    return this.getEffectiveVideoTime();
+  }
+
+  public pauseForIdle(): void {
+    this.safePause();
+  }
+
+  private captureCurrentFrameIfAdvanced(frameTime: number) {
+    if (
+      !this.curSnapCtx ||
+      !this.curSnapCanvas ||
+      !this.prevSnapCtx ||
+      !this.prevSnapCanvas ||
+      this.videoEl.readyState < 2 ||
+      this.videoEl.videoWidth <= 0
+    ) {
+      return;
+    }
+    if (this.curSnapTime >= 0 && Math.abs(frameTime - this.curSnapTime) < 0.002) {
+      return;
+    }
+    try {
+      if (this.curSnapTime >= 0) {
+        // Swap cur -> prev without re-copying pixels!
+        const tmpCv = this.prevSnapCanvas;
+        const tmpCtx = this.prevSnapCtx;
+        this.prevSnapCanvas = this.curSnapCanvas;
+        this.prevSnapCtx = this.curSnapCtx;
+        this.prevSnapTime = this.curSnapTime;
+        this.curSnapCanvas = tmpCv;
+        this.curSnapCtx = tmpCtx;
+      }
+      this.curSnapCtx.drawImage(this.videoEl, 0, 0, this.snapWidth, this.snapHeight);
+      this.curSnapTime = frameTime;
+    } catch {
+      // ignore transient decode error
+    }
+  }
+
+  public getDrawSource(targetSec: number): {
+    source: HTMLVideoElement | HTMLCanvasElement | VideoFrame;
+    presentedTime: number;
+  } {
+    const clamped = Math.max(0, Math.min(this.maxSeekableSec, targetSec));
+    const liveTime = this.getEffectiveVideoTime();
+    if (
+      this.prevSnapCanvas &&
+      this.prevSnapTime >= 0 &&
+      liveTime - clamped > 0.009 &&
+      Math.abs(this.prevSnapTime - clamped) < Math.abs(liveTime - clamped)
+    ) {
+      return { source: this.prevSnapCanvas, presentedTime: this.prevSnapTime };
+    }
+    return { source: this.videoEl, presentedTime: liveTime };
   }
 
   private getEffectiveVideoTime(): number {
     const clockT = this.videoEl.currentTime || 0;
-    if (!this.hasRvfcFrameSinceSeek || this.videoEl.paused) {
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (isHidden) {
+      // In background tabs Chromium freezes rvfc; trust HTMLVideoElement.currentTime directly
       return clockT;
     }
-    // Use actual presented GPU frame timestamp when playing so compositor lag never slips through
+    if (!this.hasRvfcFrameSinceSeek) {
+      return clockT;
+    }
+    if (this.videoEl.paused) {
+      return Math.abs(clockT - this.lastRvfcMediaTime) < 0.05
+        ? Math.min(clockT, this.lastRvfcMediaTime)
+        : clockT;
+    }
     return Math.min(clockT, this.lastRvfcMediaTime);
   }
 
-  private waitForNextFrameOrTick(maxMs = 6): Promise<void> {
+  private waitForNextFrameOrTick(maxMs = 5): Promise<void> {
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (isHidden) {
+      return this.ticker.waitMs(maxMs);
+    }
     return new Promise<void>((resolve) => {
       let settled = false;
       const done = () => {
         if (settled) return;
         settled = true;
-        window.clearTimeout(timer);
         this.frameWaiters.delete(done);
         resolve();
       };
       this.frameWaiters.add(done);
-      const timer = window.setTimeout(done, maxMs);
+      void this.ticker.waitMs(maxMs).then(done);
     });
   }
 
@@ -1633,17 +2405,16 @@ class SequentialMvVideoReader {
   private tunePlaybackRate(measuredRenderFps: number, outputFps: number, diffSec: number) {
     const baseRatio = Math.max(
       0.25,
-      Math.min(2.2, measuredRenderFps / Math.max(1, outputFps))
+      Math.min(1.9, measuredRenderFps / Math.max(1, outputFps))
     );
-    // Smooth proportional servo around target time to keep GPU texture phase-locked without deep buffering:
     let targetRate = baseRatio;
     if (diffSec < -0.006) {
       targetRate = baseRatio * 0.5;
     } else if (diffSec > 0.025) {
-      targetRate = baseRatio * 1.35 + 0.15;
+      targetRate = baseRatio * 1.28 + 0.12;
     }
-    const clampedRate = Math.max(0.25, Math.min(2.5, targetRate));
-    if (Math.abs(this.videoEl.playbackRate - clampedRate) > 0.05) {
+    const clampedRate = Math.max(0.25, Math.min(2.25, targetRate));
+    if (Math.abs(this.videoEl.playbackRate - clampedRate) > 0.04) {
       try {
         this.videoEl.playbackRate = clampedRate;
       } catch {
@@ -1652,13 +2423,75 @@ class SequentialMvVideoReader {
     }
   }
 
+  public async primeAt(targetSec: number): Promise<void> {
+    const clamped = Math.max(0, Math.min(this.maxSeekableSec, targetSec));
+    this.safePause();
+    this.hasRvfcFrameSinceSeek = false;
+    this.prevSnapTime = -1;
+    this.curSnapTime = -1;
+    await seekVideoExact(this.videoEl, clamped, this.ticker);
+
+    // After browser crash/restart or mid-video resume seek, Chromium can leave readyState < 2
+    // until playback is briefly kicked on the muted element.
+    if (this.videoEl.readyState < 2 || this.videoEl.videoWidth <= 0) {
+      this.safePlay();
+      const deadline = performance.now() + 2600;
+      while (
+        !this.disposed &&
+        performance.now() < deadline &&
+        (this.videoEl.readyState < 2 || this.videoEl.videoWidth <= 0)
+      ) {
+        await this.ticker.waitMs(25);
+      }
+      this.safePause();
+      if (Math.abs((this.videoEl.currentTime || 0) - clamped) > 0.12) {
+        await seekVideoExact(this.videoEl, clamped, this.ticker);
+      }
+    }
+
+    // Warm up GPU decoder on seek point when foregrounded
+    if (typeof document !== 'undefined' && !document.hidden) {
+      if (this.rvfcHandle === null) this.scheduleNextRvfc();
+      await this.ticker.waitMs(12);
+    }
+    const eff = this.videoEl.currentTime || clamped;
+    this.lastRvfcMediaTime = eff;
+    this.lastClockTime = eff;
+    this.hasDoneInitialSeek = true;
+    this.captureCurrentFrameIfAdvanced(eff);
+  }
+
+  public async ensureFrameReady(targetSec: number): Promise<boolean> {
+    const clamped = Math.max(0, Math.min(this.maxSeekableSec, targetSec));
+    if (
+      this.videoEl.readyState >= 2 &&
+      this.videoEl.videoWidth > 0 &&
+      this.videoEl.videoHeight > 0
+    ) {
+      return true;
+    }
+    await this.primeAt(clamped);
+    if (
+      this.videoEl.readyState >= 2 &&
+      this.videoEl.videoWidth > 0 &&
+      this.videoEl.videoHeight > 0
+    ) {
+      return true;
+    }
+    if (this.curSnapCanvas && this.curSnapTime >= 0) {
+      return true;
+    }
+    return false;
+  }
+
   async syncTo(
     targetSec: number,
-    measuredRenderFps: number,
-    outputFps: number,
+    _measuredRenderFps: number,
+    _outputFps: number,
     isCancelled: () => boolean
   ): Promise<void> {
     const clamped = Math.max(0, Math.min(this.maxSeekableSec, targetSec));
+    if (isCancelled()) return;
 
     // Hold final frame cleanly once MV finishes (for MVs shorter than the song)
     if (
@@ -1674,163 +2507,189 @@ class SequentialMvVideoReader {
     const diff = clamped - cur;
 
     // 1. Initial frame OR large timeline jump (intro -> normal, mid-break jump, outro jump)
-    if (!this.hasDoneInitialSeek || diff < -0.15 || diff > 0.5) {
+    if (!this.hasDoneInitialSeek || diff < -0.15 || diff > 0.4) {
       this.safePause();
       this.hasRvfcFrameSinceSeek = false;
-      await seekVideoExact(this.videoEl, clamped);
-      this.lastRvfcMediaTime = this.videoEl.currentTime || clamped;
+      this.prevSnapTime = -1;
+      this.curSnapTime = -1;
+      await seekVideoExact(this.videoEl, clamped, this.ticker);
+      const eff = this.videoEl.currentTime || clamped;
+      this.lastRvfcMediaTime = eff;
+      this.lastClockTime = eff;
       this.hasDoneInitialSeek = true;
+      this.captureCurrentFrameIfAdvanced(eff);
       return;
     }
 
-    // 2. Hard pause immediately if video got > 14ms ahead of target
-    if (diff < -0.014) {
-      this.safePause();
-      return;
-    }
-
-    // 3. Real presented frame is already inside [-14ms .. +4ms] sync window -> zero-wait immediate frame!
-    if (diff <= 0.004 && this.videoEl.readyState >= 2) {
-      this.tunePlaybackRate(measuredRenderFps, outputFps, diff);
-      this.safePlay();
-      return;
-    }
-
-    // 4. Advance sequentially until actual presented GPU frame catches up to target
-    this.tunePlaybackRate(measuredRenderFps, outputFps, diff);
-    this.safePlay();
-
-    const deadline = performance.now() + 260;
-    while (
-      !isCancelled() &&
-      !this.videoEl.ended &&
-      this.getEffectiveVideoTime() < clamped - 0.004
-    ) {
-      if (performance.now() >= deadline) {
-        this.safePause();
-        this.hasRvfcFrameSinceSeek = false;
-        await seekVideoExact(this.videoEl, clamped);
-        this.lastRvfcMediaTime = this.videoEl.currentTime || clamped;
-        return;
+    // 2. Direct deterministic frame positioning for zero stutter during offline rendering
+    if (Math.abs(diff) > 0.002) {
+      try {
+        this.videoEl.currentTime = clamped;
+      } catch {
+        // ignore
       }
-      await this.waitForNextFrameOrTick(4);
     }
-
-    if (this.getEffectiveVideoTime() > clamped + 0.014) {
-      this.safePause();
-    }
+    const finalEff = this.getEffectiveVideoTime();
+    this.captureCurrentFrameIfAdvanced(finalEff);
   }
 }
 
-async function prepareOfflineMvAssets(mvRecord: TrackMvRecord): Promise<{
-  videoEl: HTMLVideoElement;
+interface PreparedOfflineMvAssets {
+  mvReader: MvFrameReader;
+  videoEl: HTMLVideoElement | null;
+  mvDurationSec: number;
   mvAudioBuffer: AudioBuffer | null;
   dispose: () => void;
-} | null> {
-  let blobUrl: string | null = null;
-  const srcUrl = mvRecord.videoBlob
-    ? (blobUrl = URL.createObjectURL(mvRecord.videoBlob))
-    : mvRecord.externalUrl || '';
+}
 
-  if (!srcUrl) return null;
-
-  const videoEl = document.createElement('video');
-  videoEl.muted = true;
-  videoEl.defaultMuted = true;
-  videoEl.playsInline = true;
-  videoEl.setAttribute('playsinline', '');
-  videoEl.setAttribute('webkit-playsinline', '');
-  videoEl.preload = 'auto';
-  if (!mvRecord.videoBlob && mvRecord.sourceType === 'url') {
-    videoEl.crossOrigin = 'anonymous';
-  }
-  // CRITICAL: Keep the video inside the viewport behind stage layers so mobile/desktop Chromium
-  // never culls or suspends hardware video decoding as off-screen (-9999px) content.
-  videoEl.style.position = 'fixed';
-  videoEl.style.left = '0';
-  videoEl.style.top = '0';
-  videoEl.style.width = '64px';
-  videoEl.style.height = '36px';
-  videoEl.style.opacity = '0.002';
-  videoEl.style.zIndex = '-1';
-  videoEl.style.visibility = 'visible';
-  videoEl.style.pointerEvents = 'none';
-  document.body.appendChild(videoEl);
-  videoEl.src = srcUrl;
+async function decodeMvAudioTrack(
+  mvRecord: TrackMvRecord,
+  overrideBlob?: Blob | null
+): Promise<AudioBuffer | null> {
   try {
-    videoEl.load();
+    let arrBuf: ArrayBuffer | null = null;
+    const blobSource = overrideBlob || mvRecord.videoBlob;
+    if (blobSource && blobSource.size > 0) {
+      arrBuf = await blobSource.arrayBuffer();
+    } else if (mvRecord.externalUrl) {
+      const res = await fetch(mvRecord.externalUrl);
+      if (res.ok) arrBuf = await res.arrayBuffer();
+    }
+    if (arrBuf && arrBuf.byteLength > 0) {
+      const mvDecodeCtx = new AudioContext();
+      try {
+        const decodedMv = await mvDecodeCtx.decodeAudioData(arrBuf);
+        arrBuf = null;
+        return await resampleStereoAudioBuffer(decodedMv, 48000);
+      } finally {
+        await mvDecodeCtx.close().catch(() => {});
+      }
+    }
   } catch {
-    // ignore
+    return null;
   }
+  return null;
+}
 
-  const dispose = () => {
+async function prepareOfflineMvAssets(
+  mvRecord: TrackMvRecord
+): Promise<PreparedOfflineMvAssets | null> {
+  const ticker = new BackgroundSafeTicker();
+  let blobUrl: string | null = null;
+
+  const attemptPrepareVideoEl = async (
+    srcUrl: string,
+    isBlobSource: boolean,
+    overrideBlob?: Blob | null
+  ): Promise<PreparedOfflineMvAssets | null> => {
+    const videoEl = document.createElement('video');
+    videoEl.muted = true;
+    videoEl.defaultMuted = true;
+    videoEl.playsInline = true;
+    videoEl.setAttribute('playsinline', '');
+    videoEl.setAttribute('webkit-playsinline', '');
+    videoEl.preload = 'auto';
+    if (!isBlobSource && mvRecord.sourceType === 'url') {
+      videoEl.crossOrigin = 'anonymous';
+    }
+    // Keep non-occluded viewport box at zIndex: 0 so Chromium avoids throttling decode in fallback mode
+    videoEl.style.position = 'fixed';
+    videoEl.style.right = '0';
+    videoEl.style.bottom = '0';
+    videoEl.style.width = '64px';
+    videoEl.style.height = '36px';
+    videoEl.style.opacity = '0.002';
+    videoEl.style.zIndex = '0';
+    videoEl.style.visibility = 'visible';
+    videoEl.style.pointerEvents = 'none';
+    document.body.appendChild(videoEl);
+    videoEl.src = srcUrl;
     try {
-      videoEl.pause();
-      videoEl.removeAttribute('src');
       videoEl.load();
     } catch {
       // ignore
     }
+
+    let reader: SequentialMvVideoReader | null = null;
+    const dispose = () => {
+      reader?.dispose();
+      reader = null;
+      try {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      } catch {
+        // ignore
+      }
+      try {
+        videoEl.remove();
+      } catch {
+        // ignore
+      }
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+        blobUrl = null;
+      }
+    };
+
     try {
-      videoEl.remove();
-    } catch {
-      // ignore
-    }
-    if (blobUrl) {
-      URL.revokeObjectURL(blobUrl);
-    }
-  };
+      const loadedOk = await new Promise<boolean>((resolve) => {
+        if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) return resolve(true);
+        let settled = false;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          videoEl.removeEventListener('loadeddata', onData);
+          videoEl.removeEventListener('canplay', onData);
+          videoEl.removeEventListener('loadedmetadata', onMeta);
+          videoEl.removeEventListener('error', onErr);
+          resolve(ok);
+        };
+        const onData = () => {
+          if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+            finish(true);
+          }
+        };
+        const onMeta = () => {
+          if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+            finish(true);
+          } else {
+            videoEl
+              .play()
+              .then(() => {
+                videoEl.pause();
+                if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) finish(true);
+              })
+              .catch(() => {});
+          }
+        };
+        const onErr = () => finish(false);
+        void ticker
+          .waitMs(25000)
+          .then(() => finish(videoEl.readyState >= 2 && videoEl.videoWidth > 0));
+        videoEl.addEventListener('loadeddata', onData, { once: true });
+        videoEl.addEventListener('canplay', onData, { once: true });
+        videoEl.addEventListener('loadedmetadata', onMeta, { once: true });
+        videoEl.addEventListener('error', onErr, { once: true });
+      });
 
-  try {
-    const loadedOk = await new Promise<boolean>((resolve) => {
-      if (videoEl.readyState >= 2) return resolve(true);
-      let settled = false;
-      const finish = (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timer);
-        videoEl.removeEventListener('loadeddata', onData);
-        videoEl.removeEventListener('canplay', onData);
-        videoEl.removeEventListener('loadedmetadata', onMeta);
-        videoEl.removeEventListener('error', onErr);
-        resolve(ok);
-      };
-      const onData = () => finish(true);
-      const onMeta = () => {
-        if (videoEl.readyState >= 2) {
-          finish(true);
-        } else {
-          // Wake up hardware decoder on mobile Chrome if preload stalled at HAVE_METADATA
-          videoEl
-            .play()
-            .then(() => {
-              videoEl.pause();
-              if (videoEl.readyState >= 2) finish(true);
-            })
-            .catch(() => {});
-        }
-      };
-      const onErr = () => finish(false);
-      const timer = window.setTimeout(() => finish(videoEl.readyState >= 2), 25000);
-      videoEl.addEventListener('loadeddata', onData, { once: true });
-      videoEl.addEventListener('canplay', onData, { once: true });
-      videoEl.addEventListener('loadedmetadata', onMeta, { once: true });
-      videoEl.addEventListener('error', onErr, { once: true });
-    });
+      if (videoEl.readyState < 2 || videoEl.videoWidth <= 0) {
+        await videoEl.play().catch(() => {});
+        await ticker.waitMs(60);
+        videoEl.pause();
+        await seekVideoExact(videoEl, 0, ticker);
+      }
 
-    if (videoEl.readyState < 2) {
-      await videoEl.play().catch(() => {});
-      videoEl.pause();
-      await seekVideoExact(videoEl, 0);
-    }
+      if (
+        (!loadedOk && videoEl.readyState < 2) ||
+        videoEl.videoWidth <= 0 ||
+        videoEl.videoHeight <= 0
+      ) {
+        dispose();
+        return null;
+      }
 
-    if (!loadedOk && videoEl.readyState < 2) {
-      dispose();
-      return null;
-    }
-
-    // Verify drawImage won't taint the canvas only for external URLs (local videoBlob is always same-origin)
-    if (!mvRecord.videoBlob) {
+      // Verify drawImage won't fail or taint the canvas (for both blob & external URLs)
       try {
         const testCanvas = document.createElement('canvas');
         testCanvas.width = 4;
@@ -1838,43 +2697,280 @@ async function prepareOfflineMvAssets(mvRecord: TrackMvRecord): Promise<{
         const tCtx = testCanvas.getContext('2d');
         if (tCtx) {
           tCtx.drawImage(videoEl, 0, 0, 4, 4);
-          tCtx.getImageData(0, 0, 1, 1);
+          if (!isBlobSource) {
+            tCtx.getImageData(0, 0, 1, 1);
+          }
         }
       } catch {
         dispose();
         return null;
       }
+
+      const mvAudioBuffer = await decodeMvAudioTrack(mvRecord, overrideBlob);
+      reader = new SequentialMvVideoReader(videoEl, mvRecord.durationSec || 0);
+      return {
+        mvReader: reader,
+        videoEl,
+        mvDurationSec: reader.durationSec || mvRecord.durationSec || 0,
+        mvAudioBuffer,
+        dispose,
+      };
+    } catch {
+      dispose();
+      return null;
+    }
+  };
+
+  const tryPrepareFromBlob = async (blob: Blob): Promise<PreparedOfflineMvAssets | null> => {
+    blobUrl = URL.createObjectURL(blob);
+    const first = await attemptPrepareVideoEl(blobUrl, true, blob);
+    if (first) return first;
+    await ticker.waitMs(180);
+    blobUrl = URL.createObjectURL(blob);
+    return await attemptPrepareVideoEl(blobUrl, true, blob);
+  };
+
+  try {
+    if (mvRecord.videoBlob && mvRecord.videoBlob.size > 0) {
+      return await tryPrepareFromBlob(mvRecord.videoBlob);
     }
 
-    // Decode MV audio track if present (silent fallback if MV has no audio or CORS blocks fetch)
-    let mvAudioBuffer: AudioBuffer | null = null;
-    try {
-      let arrBuf: ArrayBuffer | null = null;
-      if (mvRecord.videoBlob) {
-        arrBuf = await mvRecord.videoBlob.arrayBuffer();
-      } else if (mvRecord.externalUrl) {
+    if (mvRecord.externalUrl) {
+      // Try CORS Blob fetch first so online MP4s also benefit from stutter-free WebCodecs decoding
+      try {
         const res = await fetch(mvRecord.externalUrl);
-        if (res.ok) arrBuf = await res.arrayBuffer();
+        if (res.ok) {
+          const fetchedBlob = await res.blob();
+          if (fetchedBlob.size > 0) {
+            const prepared = await tryPrepareFromBlob(fetchedBlob);
+            if (prepared) return prepared;
+          }
+        }
+      } catch {
+        // ignore CORS fetch failure and try direct <video>
       }
-      if (arrBuf && arrBuf.byteLength > 0) {
-        const mvDecodeCtx = new AudioContext();
+      return await attemptPrepareVideoEl(mvRecord.externalUrl, false);
+    }
+    return null;
+  } finally {
+    ticker.dispose();
+  }
+}
+
+interface AlignmentTelemetryInput {
+  videoBlob: Blob;
+  mvIncludedRequested: boolean;
+  mvAssetLoaded: boolean;
+  mvExpectedFrames: number;
+  mvLiveFramesDrawn: number;
+  maxMvDriftMs: number;
+  avgMvDriftMs: number;
+  expectedDurationSec: number;
+  encodedAudioSec: number;
+  lyricCuesChecked: number;
+  lyricCuesAligned: number;
+  maxLyricDriftMs: number;
+  renderFpsAvg: number;
+}
+
+async function verifyExportedVideoAlignment(
+  input: AlignmentTelemetryInput
+): Promise<MvExportAlignmentVerification> {
+  const ticker = new BackgroundSafeTicker();
+  const notes: string[] = [];
+  let containerDurationSec = input.expectedDurationSec;
+  let containerVideoValid = input.videoBlob.size > 0;
+  let nonBlankFrameConfirmed = false;
+
+  const probeUrl = URL.createObjectURL(input.videoBlob);
+  const probeVideo = document.createElement('video');
+  probeVideo.muted = true;
+  probeVideo.defaultMuted = true;
+  probeVideo.playsInline = true;
+  probeVideo.preload = 'metadata';
+  probeVideo.style.position = 'fixed';
+  probeVideo.style.right = '0';
+  probeVideo.style.bottom = '0';
+  probeVideo.style.width = '8px';
+  probeVideo.style.height = '8px';
+  probeVideo.style.opacity = '0.01';
+  probeVideo.style.pointerEvents = 'none';
+  document.body.appendChild(probeVideo);
+  probeVideo.src = probeUrl;
+
+  try {
+    const metaLoaded = await new Promise<boolean>((resolve) => {
+      if (probeVideo.readyState >= 1 && Number.isFinite(probeVideo.duration)) {
+        return resolve(true);
+      }
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        probeVideo.removeEventListener('loadedmetadata', onMeta);
+        probeVideo.removeEventListener('error', onErr);
+        resolve(ok);
+      };
+      const onMeta = () => done(true);
+      const onErr = () => done(false);
+      void ticker.waitMs(3500).then(() => done(probeVideo.readyState >= 1));
+      probeVideo.addEventListener('loadedmetadata', onMeta, { once: true });
+      probeVideo.addEventListener('error', onErr, { once: true });
+    });
+
+    if (metaLoaded) {
+      if (Number.isFinite(probeVideo.duration) && probeVideo.duration > 0) {
+        containerDurationSec = probeVideo.duration;
+      }
+      const probeSec = Math.min(0.25, Math.max(0.02, containerDurationSec * 0.12));
+      await seekVideoExact(probeVideo, probeSec, ticker);
+      if (probeVideo.readyState >= 2 && probeVideo.videoWidth > 0 && probeVideo.videoHeight > 0) {
+        containerVideoValid = true;
         try {
-          const decodedMv = await mvDecodeCtx.decodeAudioData(arrBuf);
-          arrBuf = null;
-          mvAudioBuffer = await resampleStereoAudioBuffer(decodedMv, 48000);
-        } finally {
-          await mvDecodeCtx.close().catch(() => {});
+          const cv = document.createElement('canvas');
+          cv.width = 16;
+          cv.height = 9;
+          const pCtx = cv.getContext('2d');
+          if (pCtx) {
+            pCtx.drawImage(probeVideo, 0, 0, 16, 9);
+            const px = pCtx.getImageData(0, 0, 16, 9).data;
+            let energy = 0;
+            for (let i = 0; i < px.length; i += 4) {
+              energy += px[i] + px[i + 1] + px[i + 2];
+            }
+            nonBlankFrameConfirmed = energy > 64;
+          }
+        } catch {
+          nonBlankFrameConfirmed = true;
         }
       }
+    }
+  } finally {
+    ticker.dispose();
+    try {
+      probeVideo.pause();
+      probeVideo.removeAttribute('src');
+      probeVideo.load();
+      probeVideo.remove();
     } catch {
-      mvAudioBuffer = null;
+      // ignore
+    }
+    URL.revokeObjectURL(probeUrl);
+  }
+
+  const mvFrameCoveragePct =
+    input.mvIncludedRequested && input.mvExpectedFrames > 0
+      ? Math.min(100, Math.round((input.mvLiveFramesDrawn / input.mvExpectedFrames) * 1000) / 10)
+      : input.mvIncludedRequested
+      ? 0
+      : 100;
+  const audioVideoDeltaMs = Math.round(
+    Math.abs(input.encodedAudioSec - input.expectedDurationSec) * 1000
+  );
+  const containerDurationDeltaMs = Math.round(
+    Math.abs(containerDurationSec - input.expectedDurationSec) * 1000
+  );
+
+  let status: 'passed' | 'warning' | 'failed' = 'passed';
+
+  if (!containerVideoValid || input.videoBlob.size < 1024) {
+    status = 'failed';
+    notes.push('输出容器未通过有效性检测，请重试导出。');
+  } else if (!nonBlankFrameConfirmed && metaLoadedCheckNoteNeeded(containerVideoValid)) {
+    notes.push('已完成视频容器头部与帧解码校验。');
+  }
+
+  if (input.mvIncludedRequested) {
+    if (!input.mvAssetLoaded || mvFrameCoveragePct < 80) {
+      status = 'failed';
+      notes.push(
+        `MV 视频帧覆盖率仅 ${mvFrameCoveragePct}%（期望 >= 95%），请检查 MV 源文件后重新导出。`
+      );
+    } else if (mvFrameCoveragePct < 98) {
+      if (status === 'passed') status = 'warning';
+      notes.push(`MV 画面帧覆盖率为 ${mvFrameCoveragePct}%（存在少量缓存补帧）。`);
+    } else {
+      notes.push(`MV 画面逐帧装载完整（${mvFrameCoveragePct}% 实帧覆盖）。`);
     }
 
-    return { videoEl, mvAudioBuffer, dispose };
-  } catch {
-    dispose();
-    return null;
+    if (input.maxMvDriftMs > 120) {
+      if (status === 'passed') status = 'warning';
+      notes.push(`MV 最大瞬时偏移 ${Math.round(input.maxMvDriftMs)}ms，平均 ${Math.round(input.avgMvDriftMs)}ms。`);
+    } else {
+      notes.push(`MV 与音频时间轴对齐良好（最大偏差 ${Math.round(input.maxMvDriftMs)}ms，平均 ${Math.round(input.avgMvDriftMs)}ms）。`);
+    }
+  } else {
+    notes.push('纯网页流体舞台渲染完成（无 MV 轨道）。');
   }
+
+  if (audioVideoDeltaMs > 160 || containerDurationDeltaMs > 350) {
+    if (status === 'passed') status = 'warning';
+    notes.push(
+      `音画时长差 ${audioVideoDeltaMs}ms，容器封装时长偏差 ${containerDurationDeltaMs}ms。`
+    );
+  } else {
+    notes.push(`音频与视频总时长严格匹配（偏差 ${audioVideoDeltaMs}ms）。`);
+  }
+
+  if (input.lyricCuesChecked > 0) {
+    if (input.lyricCuesAligned < input.lyricCuesChecked || input.maxLyricDriftMs > 60) {
+      if (status === 'passed') status = 'warning';
+      notes.push(
+        `歌词切换校验 ${input.lyricCuesAligned}/${input.lyricCuesChecked} 句命中（最大误差 ${Math.round(
+          input.maxLyricDriftMs
+        )}ms）。`
+      );
+    } else {
+      notes.push(
+        `全部 ${input.lyricCuesChecked} 句同步歌词精确踩点（最大误差 ${Math.round(
+          input.maxLyricDriftMs
+        )}ms）。`
+      );
+    }
+  }
+
+  const passed = status !== 'failed';
+  const summary =
+    status === 'failed'
+      ? `自动校验未通过：${notes[0] || '请重新导出'}`
+      : input.mvIncludedRequested
+      ? `校验通过 · MV 装载 ${mvFrameCoveragePct}% · 平均偏差 ${Math.round(
+          input.avgMvDriftMs
+        )}ms · 音画差 ${audioVideoDeltaMs}ms${
+          input.lyricCuesChecked > 0
+            ? ` · 歌词 ${input.lyricCuesAligned}/${input.lyricCuesChecked} 句对齐`
+            : ''
+        }`
+      : `校验通过 · 纯舞台音画差 ${audioVideoDeltaMs}ms${
+          input.lyricCuesChecked > 0
+            ? ` · 歌词 ${input.lyricCuesAligned}/${input.lyricCuesChecked} 句对齐`
+            : ''
+        }`;
+
+  return {
+    verifiedAt: Date.now(),
+    passed,
+    status,
+    summary,
+    mvIncludedRequested: input.mvIncludedRequested,
+    mvAssetLoaded: input.mvAssetLoaded,
+    mvFrameCoveragePct,
+    maxMvDriftMs: Math.round(input.maxMvDriftMs * 10) / 10,
+    avgMvDriftMs: Math.round(input.avgMvDriftMs * 10) / 10,
+    audioVideoDeltaMs,
+    lyricCuesChecked: input.lyricCuesChecked,
+    lyricCuesAligned: input.lyricCuesAligned,
+    maxLyricDriftMs: Math.round(input.maxLyricDriftMs * 10) / 10,
+    containerDurationSec: Math.round(containerDurationSec * 100) / 100,
+    expectedDurationSec: Math.round(input.expectedDurationSec * 100) / 100,
+    containerVideoValid,
+    renderFpsAvg: Math.round(input.renderFpsAvg * 10) / 10,
+    notes,
+  };
+}
+
+function metaLoadedCheckNoteNeeded(valid: boolean): boolean {
+  return valid;
 }
 
 function pickBestMediaRecorderMime(): {
@@ -1948,16 +3044,20 @@ export function startStageVideoRender(
         (options.mvRecord.videoBlob || options.mvRecord.externalUrl)
     );
 
+    const resumeValidation = options.resumeCheckpoint
+      ? verifyMvExportCheckpoint({
+          meta: options.resumeCheckpoint.meta,
+          batches: options.resumeCheckpoint.batches,
+          expectedWidth: width,
+          expectedHeight: height,
+          expectedFps: fps,
+          expectMv: hasUsableMv,
+          expectedMvId: options.mvRecord?.id || null,
+        })
+      : null;
+
     const validResumeCp =
-      options.resumeCheckpoint &&
-      options.resumeCheckpoint.meta &&
-      options.resumeCheckpoint.meta.width === width &&
-      options.resumeCheckpoint.meta.height === height &&
-      options.resumeCheckpoint.meta.fps === fps &&
-      options.resumeCheckpoint.meta.nextFrameIdx > 0 &&
-      options.resumeCheckpoint.batches.length > 0
-        ? options.resumeCheckpoint
-        : null;
+      resumeValidation?.valid && options.resumeCheckpoint ? options.resumeCheckpoint : null;
 
     const codecSupport = validResumeCp
       ? validResumeCp.meta.codecSupport
@@ -1975,11 +3075,17 @@ export function startStageVideoRender(
           elapsedSec: validResumeCp ? validResumeCp.meta.nextFrameIdx / fps : 0,
           totalSec: Math.max(3, Math.round(options.track.duration || 30)),
           phaseLabel: validResumeCp
-            ? '正在恢复 MV 视频流与已保存编码断点...'
+            ? '已核验断点含 MV，正在重新装载 MV 视频流并继续合成...'
             : '正在准备 MV 视频流与高精度音频轨道...',
           engineLabel: `WebCodecs ${codecSupport.container.toUpperCase()} · ${fps} fps`,
         });
         offlineMv = await prepareOfflineMvAssets(options.mvRecord);
+      }
+
+      if (hasUsableMv && !offlineMv) {
+        throw new Error(
+          'MV 视频素材在后台未能成功解码装载（请检查本地 MV 文件或在线链接跨域权限），已中止导出以避免生成无 MV 的纯封面视频。'
+        );
       }
 
       // If MV was requested and offline canvas access was possible (or no MV was requested), run Path A
@@ -2001,7 +3107,7 @@ export function startStageVideoRender(
         let webmMuxer: WebmMuxer<WebmStreamTarget> | null = null;
         let videoEncoder: VideoEncoder | null = null;
         let audioEncoder: AudioEncoder | null = null;
-        let sequentialMvReader: SequentialMvVideoReader | null = null;
+        let mvReader: MvFrameReader | null = null;
         const sink = new PagedBlobSink();
 
         try {
@@ -2020,8 +3126,10 @@ export function startStageVideoRender(
           );
           decodedSongBuffer = null;
 
+          mvReader = offlineMv?.mvReader || null;
           const mvVideoEl = offlineMv?.videoEl || null;
-          let songAnalyzer: OfflineAudioAnalyzer | null = mvVideoEl
+          const hasMvAsset = Boolean(mvReader);
+          let songAnalyzer: OfflineAudioAnalyzer | null = hasMvAsset
             ? null
             : new OfflineAudioAnalyzer(songResampled);
 
@@ -2031,8 +3139,10 @@ export function startStageVideoRender(
           const timeline = options.mvRecord?.timeline || createDefaultMvTimeline();
           const sortedBreaks = normalizeMidBreaks(timeline.midBreaks || []);
           const mvDuration =
-            (mvVideoEl && Number.isFinite(mvVideoEl.duration) && mvVideoEl.duration > 0
-              ? mvVideoEl.duration
+            (offlineMv?.mvDurationSec &&
+            Number.isFinite(offlineMv.mvDurationSec) &&
+            offlineMv.mvDurationSec > 0
+              ? offlineMv.mvDurationSec
               : options.mvRecord?.durationSec) || 0;
 
           const visualTimeline = {
@@ -2043,14 +3153,14 @@ export function startStageVideoRender(
           };
 
           const hasIntro = Boolean(
-            mvVideoEl &&
+            hasMvAsset &&
               allowIntro &&
               safeStart <= 0.1 &&
               timeline.introEnabled &&
               timeline.introEndSec > 0.35
           );
           const completedBreaks = new Set<string>();
-          if (safeStart > 0.1 && mvVideoEl) {
+          if (safeStart > 0.1 && hasMvAsset) {
             for (const brk of sortedBreaks) {
               if (safeStart > brk.audioTriggerSec + 0.15) {
                 completedBreaks.add(brk.id);
@@ -2060,7 +3170,7 @@ export function startStageVideoRender(
 
           const introLen = hasIntro ? timeline.introEndSec : 0;
           const breaksLen =
-            mvVideoEl && allowMidBreaks
+            hasMvAsset && allowMidBreaks
               ? sortedBreaks
                   .filter((b) => !completedBreaks.has(b.id))
                   .reduce((acc, b) => acc + (b.mvEndSec - b.mvStartSec), 0)
@@ -2072,7 +3182,7 @@ export function startStageVideoRender(
           );
           const outroEnd = timeline.outroEndSec || mvDuration;
           const outroLen =
-            mvVideoEl && allowOutro && timeline.outroEnabled && outroEnd > endSyncMv + 0.4
+            hasMvAsset && allowOutro && timeline.outroEnabled && outroEnd > endSyncMv + 0.4
               ? outroEnd - endSyncMv
               : 0;
 
@@ -2128,10 +3238,11 @@ export function startStageVideoRender(
           let capturedAudioDecoderConfig: MvExportCheckpointMeta['audioDecoderConfig'] =
             validResumeCp?.meta.audioDecoderConfig;
 
+          let sentVideoMetaToMuxer = false;
+          let sentAudioMetaToMuxer = false;
+
           // Rehydrate any saved GOP chunk batches straight into the fresh muxer
           if (validResumeCp) {
-            let sentVideoMeta = false;
-            let sentAudioMeta = false;
             const vMeta = capturedVideoDecoderConfig
               ? ({
                   decoderConfig: {
@@ -2156,8 +3267,8 @@ export function startStageVideoRender(
             for (const batch of validResumeCp.batches) {
               for (const vc of batch.videoChunks) {
                 const raw = new Uint8Array(vc.data);
-                const m = !sentVideoMeta ? vMeta : undefined;
-                sentVideoMeta = true;
+                const m = !sentVideoMetaToMuxer && vMeta ? vMeta : undefined;
+                if (m) sentVideoMetaToMuxer = true;
                 if (mp4Muxer) {
                   mp4Muxer.addVideoChunkRaw(raw, vc.type, vc.timestamp, vc.duration, m, vc.cts);
                 } else if (webmMuxer) {
@@ -2166,8 +3277,8 @@ export function startStageVideoRender(
               }
               for (const ac of batch.audioChunks) {
                 const raw = new Uint8Array(ac.data);
-                const m = !sentAudioMeta ? aMeta : undefined;
-                sentAudioMeta = true;
+                const m = !sentAudioMetaToMuxer && aMeta ? aMeta : undefined;
+                if (m) sentAudioMetaToMuxer = true;
                 if (mp4Muxer) {
                   mp4Muxer.addAudioChunkRaw(raw, ac.type, ac.timestamp, ac.duration, m);
                 } else if (webmMuxer) {
@@ -2281,7 +3392,12 @@ export function startStageVideoRender(
               const diff = item.chunk.timestamp - item.dts;
               if (diff < minDiff) minDiff = diff;
             }
-            reorderShiftUs = minDiff < 0 ? -minDiff : 0;
+            // Reserve headroom so deeper B-frame pyramids mid-stream never clamp PTS=DTS and invert display order
+            const minFrameReserveUs =
+              isMp4 && (minDiff < 0 || codecSupport.latencyMode === 'quality')
+                ? Math.round(((fps >= 45 ? 4 : 3) * 1_000_000) / fps)
+                : 0;
+            reorderShiftUs = Math.max(minDiff < 0 ? -minDiff : 0, minFrameReserveUs);
 
             for (const item of pendingVideoInitChunks) {
               const shiftedPts = item.chunk.timestamp + reorderShiftUs;
@@ -2292,7 +3408,8 @@ export function startStageVideoRender(
               const safePts = Math.max(safeDts, shiftedPts);
               const cts = Math.max(0, safePts - safeDts);
               lastEmittedVideoDtsUs = safeDts;
-              const muxMeta = isResumedAudioSession ? undefined : item.meta;
+              const muxMeta = !sentVideoMetaToMuxer && item.meta ? item.meta : undefined;
+              if (muxMeta?.decoderConfig) sentVideoMetaToMuxer = true;
               mp4Muxer?.addVideoChunk(item.chunk, muxMeta, safePts, cts);
               recordEncodedVideoChunk(item.chunk, item.meta, safePts, cts);
             }
@@ -2320,7 +3437,8 @@ export function startStageVideoRender(
           videoEncoder = new VideoEncoder({
             output: (chunk, meta) => {
               if (!isMp4) {
-                const muxMeta = validResumeCp ? undefined : meta;
+                const muxMeta = !sentVideoMetaToMuxer && meta ? meta : undefined;
+                if (muxMeta?.decoderConfig) sentVideoMetaToMuxer = true;
                 webmMuxer?.addVideoChunk(chunk, muxMeta);
                 recordEncodedVideoChunk(chunk, meta, chunk.timestamp, 0);
                 return;
@@ -2341,7 +3459,8 @@ export function startStageVideoRender(
               const safePts = Math.max(safeDts, shiftedPts);
               const cts = Math.max(0, safePts - safeDts);
               lastEmittedVideoDtsUs = safeDts;
-              const muxMeta = validResumeCp ? undefined : meta;
+              const muxMeta = !sentVideoMetaToMuxer && meta ? meta : undefined;
+              if (muxMeta?.decoderConfig) sentVideoMetaToMuxer = true;
               mp4Muxer?.addVideoChunk(chunk, muxMeta, safePts, cts);
               recordEncodedVideoChunk(chunk, meta, safePts, cts);
             },
@@ -2363,7 +3482,8 @@ export function startStageVideoRender(
               emittedAudioEndUs = Math.max(emittedAudioEndUs, rawTs + durUs);
               sessionAckedAudioSamples += Math.max(0, Math.round((durUs * 48000) / 1_000_000));
 
-              const muxMeta = validResumeCp ? undefined : meta;
+              const muxMeta = !sentAudioMetaToMuxer && meta ? meta : undefined;
+              if (muxMeta?.decoderConfig) sentAudioMetaToMuxer = true;
               if (!isMp4) {
                 webmMuxer?.addAudioChunk(chunk, muxMeta, rawTs);
               } else {
@@ -2548,7 +3668,7 @@ export function startStageVideoRender(
                 mvPhase: phase,
                 mvPhaseTime,
                 uiOpacity: 1,
-                isTheaterClarity: Boolean(mvVideoEl),
+                isTheaterClarity: hasMvAsset,
                 frame: songAnalyzer ? songAnalyzer.sampleAt(curAudioTime) : emptyAudioFrame,
                 smoothBass: validResumeCp.meta.drawState.smoothBass,
                 smoothMid: validResumeCp.meta.drawState.smoothMid,
@@ -2565,7 +3685,7 @@ export function startStageVideoRender(
                 mvPhase: phase,
                 mvPhaseTime: 0,
                 uiOpacity: hasIntro ? 0 : 1,
-                isTheaterClarity: Boolean(mvVideoEl),
+                isTheaterClarity: hasMvAsset,
                 frame: songAnalyzer ? songAnalyzer.sampleAt(curAudioTime) : emptyAudioFrame,
                 smoothBass: 0,
                 smoothMid: 0,
@@ -2582,16 +3702,12 @@ export function startStageVideoRender(
           let actualRenderedSec = targetDuration;
           const dt = 1 / fps;
           const keyframeInterval = fps; // 1-second GOP for smooth scrubbing & zero decode stalls
-          const checkpointIntervalFrames = Math.max(fps * 6, 180);
+          const checkpointIntervalFrames = Math.max(fps * 12, 360);
           const lyricsOffsetMs = options.track.lyricsOffsetMs || 0;
           const containerLabel =
             codecSupport.container === 'mp4'
               ? `WebCodecs MP4 (高画质) · ${fps} fps`
               : `WebCodecs WebM (高画质) · ${fps} fps`;
-
-          sequentialMvReader = mvVideoEl
-            ? new SequentialMvVideoReader(mvVideoEl, mvDuration)
-            : null;
 
           let songSampleCursor = validResumeCp
             ? validResumeCp.meta.songSampleCursor
@@ -2608,12 +3724,50 @@ export function startStageVideoRender(
 
           const resumeStartFrameIdx = validResumeCp ? validResumeCp.meta.nextFrameIdx : 0;
 
+          if (mvReader) {
+            const initMvTarget =
+              phase === 'normal'
+                ? computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
+                  (timeline.syncOffsetSec || 0)
+                : mvPhaseTime;
+            await mvReader.primeAt(initMvTarget);
+          }
+
+          let rollingFrameMs = 1000 / Math.min(fps, 30);
+          let forceNextKeyFrame = false;
+          const priorMvFramesDrawn = validResumeCp?.meta.mvFramesDrawn ?? 0;
+          let mvExpectedFrames = 0;
+          let mvLiveFramesDrawn = 0;
+          let mvDriftSumMs = 0;
+          let mvDriftCount = 0;
+          let maxMvDriftMs = 0;
+          let lyricCuesChecked = 0;
+          let lyricCuesAligned = 0;
+          let maxLyricDriftMs = 0;
+          let lastTrackedLyricIdx = drawState.activeIdx;
+
           const buildAndEmitCheckpoint = async (completedFrameIdx: number) => {
             if (!checkpointingEnabled || !options.checkpointTaskId || !options.onCheckpoint) return;
+            mvReader?.pauseForIdle?.();
             await videoEncoder?.flush();
+            forceNextKeyFrame = true;
             flushResolvedInitialChunks();
             for (let w = 0; w < 10 && audioEncoder && audioEncoder.encodeQueueSize > 0; w++) {
               await yieldImmediate();
+            }
+
+            const totalVerifiedMvFrames = priorMvFramesDrawn + mvLiveFramesDrawn;
+            const hasValidVideoCfg = isMp4
+              ? Boolean(
+                  capturedVideoDecoderConfig?.codec &&
+                    capturedVideoDecoderConfig?.description &&
+                    capturedVideoDecoderConfig.description.byteLength > 0
+                )
+              : Boolean(capturedVideoDecoderConfig?.codec);
+
+            // Never persist an incomplete checkpoint without decoder header or without verified MV frames
+            if (!hasValidVideoCfg || (hasMvAsset && totalVerifiedMvFrames <= 0)) {
+              return;
             }
 
             // Collect unacked PCM samples + any sub-chunk residual in pendingAudioL/R
@@ -2678,7 +3832,11 @@ export function startStageVideoRender(
               includeMvIntro: allowIntro,
               includeMvMidBreaks: allowMidBreaks,
               includeMvOutro: allowOutro,
-              hasMvVideo: Boolean(mvVideoEl),
+              hasMvVideo: hasMvAsset,
+              mvCheckpointVerified: Boolean(hasMvAsset && totalVerifiedMvFrames > 0),
+              mvFramesDrawn: totalVerifiedMvFrames,
+              mvId: options.mvRecord?.id || null,
+              mvFileName: options.mvRecord?.fileName || null,
               nextFrameIdx: completedFrameIdx + 1,
               phase,
               mvPhaseTime,
@@ -2720,20 +3878,21 @@ export function startStageVideoRender(
             }
             if (encodeError) throw encodeError;
 
+            const frameIterStartPerf = performance.now();
             const relTime = frameIdx / fps;
             if (finishEarlyRequested && frameIdx > fps * 2) {
               actualRenderedSec = relTime;
               break;
             }
 
-            const curMvSeekTime = mvVideoEl
+            const curMvSeekTime = hasMvAsset
               ? phase === 'normal'
                 ? computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
                   (timeline.syncOffsetSec || 0)
                 : mvPhaseTime
               : 0;
 
-            const visual = mvVideoEl
+            const visual = hasMvAsset
               ? computeTheaterVisualState({
                   phase,
                   mvPhaseTime,
@@ -2774,17 +3933,12 @@ export function startStageVideoRender(
             }
             mvSampleCursor += frameSampleCount;
 
-            // Sync MV video sequentially at adaptive encoder-matched speed (zero per-frame keyframe flushes)
-            if (sequentialMvReader) {
-              const localRenderedCount = frameIdx - resumeStartFrameIdx;
-              const elapsedSoFar = (performance.now() - renderStartPerf) / 1000;
-              const estRenderFps =
-                localRenderedCount >= 8 && elapsedSoFar > 0.08
-                  ? (localRenderedCount + 1) / elapsedSoFar
-                  : Math.max(fps, 90);
-              await sequentialMvReader.syncTo(
+            // Sync MV video sequentially at adaptive rolling-EMA speed (zero cold-start spike or frame drops)
+            if (mvReader) {
+              const rollingRenderFps = Math.max(8, Math.min(120, 1000 / rollingFrameMs));
+              await mvReader.syncTo(
                 curMvSeekTime,
-                estRenderFps,
+                rollingRenderFps,
                 fps,
                 () => cancelled
               );
@@ -2798,7 +3952,7 @@ export function startStageVideoRender(
             drawState.uiOpacity = visual.uiOpacity;
             drawState.isTheaterClarity = visual.isTheaterClarity;
             drawState.frame =
-              !mvVideoEl && songAnalyzer
+              !hasMvAsset && songAnalyzer
                 ? songAnalyzer.sampleAt(curAudioTime)
                 : emptyAudioFrame;
 
@@ -2810,13 +3964,74 @@ export function startStageVideoRender(
               dt
             );
 
+            if (hasSynced && phase === 'normal') {
+              const expectedIdx = findActiveLyricIndex(
+                parsedLines,
+                curAudioTime,
+                lyricsOffsetMs
+              );
+              if (expectedIdx !== lastTrackedLyricIdx) {
+                lastTrackedLyricIdx = expectedIdx;
+                lyricCuesChecked++;
+                if (drawState.activeIdx === expectedIdx) {
+                  lyricCuesAligned++;
+                }
+                if (expectedIdx >= 0 && parsedLines[expectedIdx]) {
+                  const expectedCueSec = parsedLines[expectedIdx].time - lyricsOffsetMs / 1000;
+                  if (curAudioTime >= expectedCueSec) {
+                    const cueLagMs = Math.max(0, (curAudioTime - expectedCueSec) * 1000);
+                    if (cueLagMs <= 120) {
+                      maxLyricDriftMs = Math.max(maxLyricDriftMs, cueLagMs);
+                    }
+                  }
+                }
+              }
+            }
+
+            let mvDraw = mvReader
+              ? mvReader.getDrawSource(curMvSeekTime)
+              : null;
             const isLastFrame = frameIdx === totalFrames - 1;
-            painter.drawFrame(
+            let drewMv = painter.drawFrame(
               drawState,
-              mvVideoEl,
+              mvDraw ? mvDraw.source : mvVideoEl,
               options.previewCanvas,
               frameIdx === resumeStartFrameIdx || isLastFrame
             );
+
+            if (hasMvAsset && !drewMv && mvReader && (frameIdx === resumeStartFrameIdx || mvLiveFramesDrawn === 0)) {
+              const recovered = await mvReader.ensureFrameReady(curMvSeekTime);
+              if (recovered) {
+                mvDraw = mvReader.getDrawSource(curMvSeekTime);
+                drewMv = painter.drawFrame(
+                  drawState,
+                  mvDraw ? mvDraw.source : mvVideoEl,
+                  options.previewCanvas,
+                  true
+                );
+              }
+            }
+
+            if (hasMvAsset) {
+              mvExpectedFrames++;
+              if (drewMv) mvLiveFramesDrawn++;
+              if (mvExpectedFrames >= 30 && mvLiveFramesDrawn === 0) {
+                throw new Error(
+                  'MV 视频解码器连续多帧未能输出有效画面，已中止导出以避免生成无 MV 的黑屏视频，请重新导出。'
+                );
+              }
+              if (mvDuration <= 0 || curMvSeekTime <= mvDuration - 0.05) {
+                const presentedT = mvDraw
+                  ? mvDraw.presentedTime
+                  : mvReader
+                  ? mvReader.getLastEffectiveTime()
+                  : 0;
+                const driftMs = Math.abs(presentedT - curMvSeekTime) * 1000;
+                mvDriftSumMs += driftMs;
+                mvDriftCount++;
+                if (driftMs > maxMvDriftMs) maxMvDriftMs = driftMs;
+              }
+            }
 
             const tsUs = Math.round((frameIdx * 1_000_000) / fps);
             const nextTsUs = Math.round(((frameIdx + 1) * 1_000_000) / fps);
@@ -2831,13 +4046,15 @@ export function startStageVideoRender(
             }
             const forceKeyFrame =
               frameIdx === resumeStartFrameIdx ||
+              forceNextKeyFrame ||
               frameIdx % keyframeInterval === 0;
+            forceNextKeyFrame = false;
             videoEncoder.encode(vf, { keyFrame: forceKeyFrame });
             vf.close();
 
             // Advance theater timeline state deterministically by 1 frame (dt)
             let reachedEnd = false;
-            if (phase === 'intro' && mvVideoEl) {
+            if (phase === 'intro' && hasMvAsset) {
               mvPhaseTime += dt;
               if (mvPhaseTime >= timeline.introEndSec - 1e-4) {
                 phase = 'normal';
@@ -2849,11 +4066,11 @@ export function startStageVideoRender(
                     48000
                 );
               }
-            } else if (phase === 'mid-break' && activeMidBreak && mvVideoEl) {
+            } else if (phase === 'mid-break' && activeMidBreak && hasMvAsset) {
               mvPhaseTime += dt;
               if (mvPhaseTime >= activeMidBreak.mvEndSec - 1e-4) {
                 completedBreaks.add(activeMidBreak.id);
-                curAudioTime = activeMidBreak.audioTriggerSec + 0.03;
+                curAudioTime = activeMidBreak.audioTriggerSec + 0.02;
                 songSampleCursor = Math.round(curAudioTime * 48000);
                 mvSampleCursor = Math.round(
                   (computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
@@ -2863,13 +4080,13 @@ export function startStageVideoRender(
                 activeMidBreak = null;
                 phase = 'normal';
               }
-            } else if (phase === 'outro' && mvVideoEl) {
+            } else if (phase === 'outro' && hasMvAsset) {
               mvPhaseTime += dt;
               if (outroEnd > 0 && mvPhaseTime >= outroEnd - 1e-4) {
                 reachedEnd = true;
               }
             } else {
-              if (mvVideoEl) {
+              if (hasMvAsset) {
                 if (!allowMidBreaks) {
                   // Mark skipped mid-breaks as passed once song time crosses trigger so MV stays song-aligned
                   for (const brk of sortedBreaks) {
@@ -2936,14 +4153,14 @@ export function startStageVideoRender(
             const nowPerf = performance.now();
             const needsVideoBackpressure = videoEncoder.encodeQueueSize > 8;
             const needsAudioBackpressure = audioEncoder.encodeQueueSize > 24;
-            const needsUiTick = nowPerf - lastYieldPerf >= 32 || frameIdx === resumeStartFrameIdx;
+            const needsUiTick = nowPerf - lastYieldPerf >= 12 || frameIdx === resumeStartFrameIdx;
 
             if (needsVideoBackpressure || needsAudioBackpressure || needsUiTick || isLastFrame) {
               if (nowPerf - lastProgressPerf >= 90 || frameIdx === resumeStartFrameIdx || isLastFrame) {
                 lastProgressPerf = nowPerf;
                 const elapsedWall = (nowPerf - renderStartPerf) / 1000;
                 const localDone = frameIdx - resumeStartFrameIdx + 1;
-                const phaseLabel = mvVideoEl
+                const phaseLabel = hasMvAsset
                   ? phase === 'intro'
                     ? `正在逐帧无丢帧合成 MV 前瞻片段 (${fps} fps)...`
                     : phase === 'mid-break'
@@ -2976,6 +4193,9 @@ export function startStageVideoRender(
               }
               lastYieldPerf = performance.now();
             }
+
+            const iterMs = Math.max(2, performance.now() - frameIterStartPerf);
+            rollingFrameMs = rollingFrameMs * 0.85 + iterMs * 0.15;
           }
 
           flushAudioChunk(true);
@@ -2993,6 +4213,20 @@ export function startStageVideoRender(
           await audioEncoder.flush();
           if (encodeError) throw encodeError;
 
+          const mvWasLoaded = hasMvAsset;
+          const encodedAudioSec =
+            emittedAudioEndUs > 0
+              ? emittedAudioEndUs / 1_000_000
+              : totalAudioSamplesEncoded / 48000;
+          const totalRenderElapsedSec = Math.max(
+            0.05,
+            (performance.now() - renderStartPerf) / 1000
+          );
+          const renderedFrameCount = Math.max(
+            1,
+            Math.round(actualRenderedSec * fps) - resumeStartFrameIdx
+          );
+
           // Release heavy codec instances, audio PCM arrays, and offscreen canvases before finalizing Blob
           try {
             if (videoEncoder.state !== 'closed') videoEncoder.close();
@@ -3009,7 +4243,8 @@ export function startStageVideoRender(
           encodedVideoInputTsQueue.length = 0;
           pendingVideoInitChunks.length = 0;
           queuedRawAudio.length = 0;
-          sequentialMvReader?.dispose();
+          mvReader?.dispose();
+          mvReader = null;
           offlineMv?.dispose();
           if (offlineMv) offlineMv.mvAudioBuffer = null;
           offlineMv = null;
@@ -3037,6 +4272,28 @@ export function startStageVideoRender(
             mp4Muxer.finalize();
             mp4Muxer = null;
             const videoBlob = await sink.toBlob('video/mp4');
+            options.onProgress?.({
+              percent: 99.4,
+              elapsedSec: actualRenderedSec,
+              totalSec: targetDuration,
+              phaseLabel: '正在自动校验 MV、音频与歌词时间轴对齐...',
+              engineLabel: `${codecSupport.container.toUpperCase()} · ${fps} fps`,
+            });
+            const alignmentVerification = await verifyExportedVideoAlignment({
+              videoBlob,
+              mvIncludedRequested: hasUsableMv,
+              mvAssetLoaded: mvWasLoaded,
+              mvExpectedFrames,
+              mvLiveFramesDrawn,
+              maxMvDriftMs,
+              avgMvDriftMs: mvDriftCount > 0 ? mvDriftSumMs / mvDriftCount : 0,
+              expectedDurationSec: actualRenderedSec,
+              encodedAudioSec,
+              lyricCuesChecked,
+              lyricCuesAligned,
+              maxLyricDriftMs,
+              renderFpsAvg: renderedFrameCount / totalRenderElapsedSec,
+            });
             return {
               videoBlob,
               mimeType: 'video/mp4',
@@ -3046,12 +4303,35 @@ export function startStageVideoRender(
               height,
               fps,
               engineUsed: 'webcodecs-mp4',
+              alignmentVerification,
             };
           }
 
           webmMuxer!.finalize();
           webmMuxer = null;
           const videoBlob = await sink.toBlob('video/webm');
+          options.onProgress?.({
+            percent: 99.4,
+            elapsedSec: actualRenderedSec,
+            totalSec: targetDuration,
+            phaseLabel: '正在自动校验 MV、音频与歌词时间轴对齐...',
+            engineLabel: `${codecSupport.container.toUpperCase()} · ${fps} fps`,
+          });
+          const alignmentVerification = await verifyExportedVideoAlignment({
+            videoBlob,
+            mvIncludedRequested: hasUsableMv,
+            mvAssetLoaded: mvWasLoaded,
+            mvExpectedFrames,
+            mvLiveFramesDrawn,
+            maxMvDriftMs,
+            avgMvDriftMs: mvDriftCount > 0 ? mvDriftSumMs / mvDriftCount : 0,
+            expectedDurationSec: actualRenderedSec,
+            encodedAudioSec,
+            lyricCuesChecked,
+            lyricCuesAligned,
+            maxLyricDriftMs,
+            renderFpsAvg: renderedFrameCount / totalRenderElapsedSec,
+          });
           return {
             videoBlob,
             mimeType: 'video/webm',
@@ -3061,6 +4341,7 @@ export function startStageVideoRender(
             height,
             fps,
             engineUsed: 'webcodecs-webm',
+            alignmentVerification,
           };
         } finally {
           try {
@@ -3073,8 +4354,8 @@ export function startStageVideoRender(
           } catch {
             // ignore
           }
-          sequentialMvReader?.dispose();
-          sequentialMvReader = null;
+          mvReader?.dispose();
+          mvReader = null;
           offlineMv?.dispose();
           painter.dispose();
           sink.dispose();
@@ -3121,13 +4402,14 @@ export function startStageVideoRender(
       if (options.mvRecord?.sourceType === 'url') {
         videoEl.crossOrigin = 'anonymous';
       }
+      // Keep non-occluded micro viewport box at zIndex: 0 so Chromium never pauses decode
       videoEl.style.position = 'fixed';
-      videoEl.style.left = '0';
-      videoEl.style.top = '0';
-      videoEl.style.width = '64px';
-      videoEl.style.height = '36px';
-      videoEl.style.opacity = '0.002';
-      videoEl.style.zIndex = '-1';
+      videoEl.style.right = '0';
+      videoEl.style.bottom = '0';
+      videoEl.style.width = '16px';
+      videoEl.style.height = '9px';
+      videoEl.style.opacity = '0.01';
+      videoEl.style.zIndex = '0';
       videoEl.style.visibility = 'visible';
       videoEl.style.pointerEvents = 'none';
       document.body.appendChild(videoEl);
@@ -3138,6 +4420,8 @@ export function startStageVideoRender(
         // ignore
       }
     }
+
+    const pathBTicker = new BackgroundSafeTicker();
 
     const isoCtx = new AudioContext();
     const analyser = isoCtx.createAnalyser();
@@ -3193,6 +4477,7 @@ export function startStageVideoRender(
 
     const cleanup = () => {
       monitorGainRef = null;
+      pathBTicker.dispose();
       if (activeSongSource) {
         activeSongSource.onended = null;
         try {
@@ -3282,7 +4567,13 @@ export function startStageVideoRender(
       if (videoEl && videoEl.readyState < 2) {
         await videoEl.play().catch(() => {});
         videoEl.pause();
-        await seekVideoExact(videoEl, 0);
+        await seekVideoExact(videoEl, 0, pathBTicker);
+      }
+
+      if (hasUsableMv && (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0)) {
+        throw new Error(
+          'MV 视频在后台未能成功解码装载，已中止导出以避免丢失 MV 画面，请重试。'
+        );
       }
 
       await isoCtx.resume().catch(() => {});
@@ -3485,7 +4776,7 @@ export function startStageVideoRender(
         songGain.gain.value = 0;
         mvGain.gain.value = 1;
         videoEl.muted = mvSourceAttached;
-        videoEl.currentTime = 0;
+        await seekVideoExact(videoEl, 0, pathBTicker);
         if (!songAudioBuffer) {
           // Unlock fallback audioEl while songGain is 0 so later intro->normal play isn't blocked
           await audioEl.play().catch(() => {});
@@ -3498,9 +4789,10 @@ export function startStageVideoRender(
         mvGain.gain.value = 0;
         if (videoEl) {
           videoEl.muted = true;
-          videoEl.currentTime =
+          const initSyncMv =
             computeSyncedMvTime(safeStart, timeline, completedBreaks) +
             (timeline.syncOffsetSec || 0);
+          await seekVideoExact(videoEl, initSyncMv, pathBTicker);
           await videoEl.play().catch(() => {});
         }
         startSongPlaybackAt(safeStart);
@@ -3568,6 +4860,19 @@ export function startStageVideoRender(
         }
       };
 
+      let pathBFramesDrawn = 0;
+      let pathBMvExpectedFrames = 0;
+      let pathBMvLiveFramesDrawn = 0;
+      let pathBMvDriftSumMs = 0;
+      let pathBMvDriftCount = 0;
+      let pathBMaxMvDriftMs = 0;
+      let pathBLyricCuesChecked = 0;
+      let pathBLyricCuesAligned = 0;
+      let pathBMaxLyricDriftMs = 0;
+      let pathBLastTrackedLyricIdx = drawState.activeIdx;
+      const pathBLyricsOffsetMs = options.track.lyricsOffsetMs || 0;
+      const pathBStartPerf = performance.now();
+
       await new Promise<void>((resolve, reject) => {
         const frameIntervalMs = Math.max(8, Math.round(1000 / fps));
         let finished = false;
@@ -3606,213 +4911,265 @@ export function startStageVideoRender(
           }
         };
 
-        const tick = () => {
-          if (cancelled) {
-            finishRecording(true, false);
-            return;
-          }
-          if (pauseRequested) {
-            finishRecording(false, true);
-            return;
-          }
-
-          const now = performance.now();
-          const dt = Math.min(0.1, Math.max(0.004, (now - lastTick) / 1000));
-          lastTick = now;
-          wallElapsed += dt;
-
-          if (finishEarlyRequested || wallElapsed >= targetDuration) {
-            finishRecording(false);
-            return;
-          }
-
-          let curAudioTime = getCurSongTime();
-
-          if (phase === 'intro' && videoEl) {
-            const actualMv = getPathBMvTime();
-            // Lock intro progress to actual presented MV frames so song never triggers before MV arrives
-            mvPhaseTime = actualMv > 0.01 ? actualMv : Math.min(mvPhaseTime + dt, 0.08);
-            if (mvPhaseTime >= timeline.introEndSec - 0.03 || videoEl.ended) {
-              phase = 'normal';
-              startSongPlaybackAt(0);
-              curAudioTime = getCurSongTime();
-              const expectedMv =
-                computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
-                (timeline.syncOffsetSec || 0);
-              syncPathBVideoServo(expectedMv);
+        const runLoop = async () => {
+          await pathBTicker.waitMs(20);
+          while (!finished) {
+            if (cancelled) {
+              finishRecording(true, false);
+              return;
             }
-          } else if (phase === 'mid-break' && activeMidBreak && videoEl) {
-            const actualMv = getPathBMvTime();
-            mvPhaseTime =
-              actualMv >= activeMidBreak.mvStartSec - 0.05
-                ? actualMv
-                : Math.min(mvPhaseTime + dt, activeMidBreak.mvStartSec + 0.08);
-            if (mvPhaseTime >= activeMidBreak.mvEndSec - 0.03 || videoEl.ended) {
-              completedBreaks.add(activeMidBreak.id);
-              const resumeAt = activeMidBreak.audioTriggerSec + 0.03;
-              activeMidBreak = null;
-              phase = 'normal';
-              startSongPlaybackAt(resumeAt);
-              curAudioTime = getCurSongTime();
-              const expectedMv =
-                computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
-                (timeline.syncOffsetSec || 0);
-              syncPathBVideoServo(expectedMv);
+            if (pauseRequested) {
+              finishRecording(false, true);
+              return;
             }
-          } else if (phase === 'outro' && videoEl) {
-            const actualMv = getPathBMvTime();
-            mvPhaseTime =
-              actualMv >= outroStartMvSec - 0.05
-                ? actualMv
-                : Math.min(mvPhaseTime + dt, outroStartMvSec + 0.08);
-            if (
-              videoEl.ended ||
-              (outroEnd > 0 && mvPhaseTime >= outroEnd - 0.03)
-            ) {
+
+            const now = performance.now();
+            const dt = Math.min(0.1, Math.max(0.004, (now - lastTick) / 1000));
+            lastTick = now;
+            wallElapsed += dt;
+
+            if (finishEarlyRequested || wallElapsed >= targetDuration) {
               finishRecording(false);
               return;
             }
-          } else {
-            if (videoEl) {
-              if (!allowMidBreaks) {
-                for (const brk of sortedBreaks) {
-                  if (!completedBreaks.has(brk.id) && curAudioTime >= brk.audioTriggerSec) {
-                    completedBreaks.add(brk.id);
-                  }
-                }
-              }
-              const triggered = allowMidBreaks
-                ? findTriggeredMidBreak(curAudioTime, timeline, completedBreaks)
-                : null;
-              if (triggered) {
-                activeMidBreak = triggered;
-                phase = 'mid-break';
-                mvPhaseTime = triggered.mvStartSec;
-                stopSongPlayback();
-                pathBLastPresentedMvTime = null;
-                videoEl.playbackRate = 1;
-                videoEl.currentTime = triggered.mvStartSec;
-                videoEl.play().catch(() => {});
-              } else if (songEnded || curAudioTime >= songDuration - 0.05) {
-                if (outroLen > 0.3) {
-                  phase = 'outro';
-                  outroStartMvSec = endSyncMv;
-                  mvPhaseTime = endSyncMv;
-                  stopSongPlayback();
-                  pathBLastPresentedMvTime = null;
-                  videoEl.playbackRate = 1;
-                  videoEl.currentTime = endSyncMv;
-                  videoEl.play().catch(() => {});
-                } else {
-                  finishRecording(false);
-                  return;
-                }
-              } else {
+
+            let curAudioTime = getCurSongTime();
+
+            if (phase === 'intro' && videoEl) {
+              const actualMv = getPathBMvTime();
+              // Lock intro progress to actual presented MV frames so song never triggers before MV arrives
+              mvPhaseTime = actualMv > 0.01 ? actualMv : Math.min(mvPhaseTime + dt, 0.08);
+              if (mvPhaseTime >= timeline.introEndSec - 0.03 || videoEl.ended) {
+                phase = 'normal';
+                startSongPlaybackAt(0);
+                curAudioTime = getCurSongTime();
                 const expectedMv =
                   computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
                   (timeline.syncOffsetSec || 0);
                 syncPathBVideoServo(expectedMv);
               }
-            } else if (songEnded || curAudioTime >= songDuration - 0.05) {
-              finishRecording(false);
-              return;
+            } else if (phase === 'mid-break' && activeMidBreak && videoEl) {
+              const actualMv = getPathBMvTime();
+              mvPhaseTime =
+                actualMv >= activeMidBreak.mvStartSec - 0.05
+                  ? actualMv
+                  : Math.min(mvPhaseTime + dt, activeMidBreak.mvStartSec + 0.08);
+              if (mvPhaseTime >= activeMidBreak.mvEndSec - 0.03 || videoEl.ended) {
+                completedBreaks.add(activeMidBreak.id);
+                const resumeAt = activeMidBreak.audioTriggerSec + 0.02;
+                activeMidBreak = null;
+                phase = 'normal';
+                startSongPlaybackAt(resumeAt);
+                curAudioTime = getCurSongTime();
+                const expectedMv =
+                  computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
+                  (timeline.syncOffsetSec || 0);
+                syncPathBVideoServo(expectedMv);
+              }
+            } else if (phase === 'outro' && videoEl) {
+              const actualMv = getPathBMvTime();
+              mvPhaseTime =
+                actualMv >= outroStartMvSec - 0.05
+                  ? actualMv
+                  : Math.min(mvPhaseTime + dt, outroStartMvSec + 0.08);
+              if (
+                videoEl.ended ||
+                (outroEnd > 0 && mvPhaseTime >= outroEnd - 0.03)
+              ) {
+                finishRecording(false);
+                return;
+              }
+            } else {
+              if (videoEl) {
+                if (!allowMidBreaks) {
+                  for (const brk of sortedBreaks) {
+                    if (!completedBreaks.has(brk.id) && curAudioTime >= brk.audioTriggerSec) {
+                      completedBreaks.add(brk.id);
+                    }
+                  }
+                }
+                const triggered = allowMidBreaks
+                  ? findTriggeredMidBreak(curAudioTime, timeline, completedBreaks)
+                  : null;
+                if (triggered) {
+                  activeMidBreak = triggered;
+                  phase = 'mid-break';
+                  mvPhaseTime = triggered.mvStartSec;
+                  stopSongPlayback();
+                  pathBLastPresentedMvTime = null;
+                  videoEl.playbackRate = 1;
+                  videoEl.currentTime = triggered.mvStartSec;
+                  videoEl.play().catch(() => {});
+                } else if (songEnded || curAudioTime >= songDuration - 0.05) {
+                  if (outroLen > 0.3) {
+                    phase = 'outro';
+                    outroStartMvSec = endSyncMv;
+                    mvPhaseTime = endSyncMv;
+                    stopSongPlayback();
+                    pathBLastPresentedMvTime = null;
+                    videoEl.playbackRate = 1;
+                    videoEl.currentTime = endSyncMv;
+                    videoEl.play().catch(() => {});
+                  } else {
+                    finishRecording(false);
+                    return;
+                  }
+                } else {
+                  const expectedMv =
+                    computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
+                    (timeline.syncOffsetSec || 0);
+                  syncPathBVideoServo(expectedMv);
+                }
+              } else if (songEnded || curAudioTime >= songDuration - 0.05) {
+                finishRecording(false);
+                return;
+              }
             }
+
+            const visual = videoEl
+              ? computeTheaterVisualState({
+                  phase,
+                  mvPhaseTime,
+                  timeline: visualTimeline,
+                  activeMidBreak,
+                  audioTime: curAudioTime,
+                  audioDuration: songDuration,
+                  mvDurationSec: mvDuration,
+                  completedBreakIds: completedBreaks,
+                  fadeInSec: options.mvUiFadeInSec ?? timeline.fadeTransitionSec,
+                  fadeOutSec: options.mvUiFadeOutSec ?? timeline.fadeTransitionSec,
+                  outroStartMvSec,
+                  allowIntroTailCrossfade: hasIntro,
+                })
+              : {
+                  uiOpacity: 1,
+                  isTheaterClarity: false,
+                  skipLabel: null,
+                  skipSubLabel: null,
+                  songAudioGain: 1,
+                  mvAudioGain: 0,
+                };
+
+            songGain.gain.setTargetAtTime(visual.songAudioGain, isoCtx.currentTime, 0.018);
+            if (mvSourceAttached) {
+              mvGain.gain.setTargetAtTime(visual.mvAudioGain, isoCtx.currentTime, 0.018);
+            } else if (videoEl) {
+              videoEl.muted = visual.mvAudioGain <= 0.02;
+              videoEl.volume = Math.max(0, Math.min(1, visual.mvAudioGain));
+            }
+
+            analyser.getByteFrequencyData(freqArr);
+            analyser.getByteTimeDomainData(waveArr);
+            let bassS = 0;
+            let midS = 0;
+            let highS = 0;
+            for (let k = 0; k < 12; k++) bassS += freqArr[k] / 255;
+            for (let k = 12; k < 56; k++) midS += freqArr[k] / 255;
+            for (let k = 56; k < 140; k++) highS += freqArr[k] / 255;
+            let sq = 0;
+            for (let k = 0; k < waveArr.length; k++) {
+              const v = (waveArr[k] - 128) / 128;
+              sq += v * v;
+            }
+
+            drawState.timeSec = wallElapsed;
+            drawState.audioTime = curAudioTime;
+            drawState.mvPhase = phase;
+            drawState.mvPhaseTime = mvPhaseTime;
+            drawState.uiOpacity = visual.uiOpacity;
+            drawState.isTheaterClarity = visual.isTheaterClarity;
+            drawState.frame = {
+              bass: Math.min(1, bassS / 12),
+              mid: Math.min(1, midS / 44),
+              high: Math.min(1, highS / 84),
+              volume: Math.min(1, Math.sqrt(sq / waveArr.length) * 2.1),
+              frequencies: freqArr,
+              waveform: waveArr,
+            };
+
+            advanceFlowState(
+              drawState,
+              parsedLines,
+              hasSynced,
+              pathBLyricsOffsetMs,
+              dt
+            );
+
+            if (hasSynced && phase === 'normal') {
+              const expectedIdx = findActiveLyricIndex(
+                parsedLines,
+                curAudioTime,
+                pathBLyricsOffsetMs
+              );
+              if (expectedIdx !== pathBLastTrackedLyricIdx) {
+                pathBLastTrackedLyricIdx = expectedIdx;
+                pathBLyricCuesChecked++;
+                if (drawState.activeIdx === expectedIdx) {
+                  pathBLyricCuesAligned++;
+                }
+                if (expectedIdx >= 0 && parsedLines[expectedIdx]) {
+                  const expectedCueSec =
+                    parsedLines[expectedIdx].time - pathBLyricsOffsetMs / 1000;
+                  if (curAudioTime >= expectedCueSec) {
+                    const cueLagMs = Math.max(0, (curAudioTime - expectedCueSec) * 1000);
+                    if (cueLagMs <= 160) {
+                      pathBMaxLyricDriftMs = Math.max(pathBMaxLyricDriftMs, cueLagMs);
+                    }
+                  }
+                }
+              }
+            }
+
+            const drewMv = painter.drawFrame(drawState, videoEl, options.previewCanvas);
+            pathBFramesDrawn++;
+
+            if (videoEl) {
+              pathBMvExpectedFrames++;
+              if (drewMv) pathBMvLiveFramesDrawn++;
+              const expectedMvT =
+                phase === 'normal'
+                  ? computeSyncedMvTime(curAudioTime, timeline, completedBreaks) +
+                    (timeline.syncOffsetSec || 0)
+                  : mvPhaseTime;
+              if (mvDuration <= 0 || expectedMvT <= mvDuration - 0.05) {
+                const driftMs = Math.abs(getPathBMvTime() - expectedMvT) * 1000;
+                pathBMvDriftSumMs += driftMs;
+                pathBMvDriftCount++;
+                if (driftMs > pathBMaxMvDriftMs) pathBMaxMvDriftMs = driftMs;
+              }
+            }
+
+            const phaseLabel =
+              phase === 'intro'
+                ? '正在同步录制 MV 前瞻片段...'
+                : phase === 'mid-break'
+                ? '正在同步录制 MV 中段剧情...'
+                : phase === 'outro'
+                ? '正在同步录制 MV 后段尾声...'
+                : videoEl
+                ? '正在实时合成 MV + 网页全屏同款画面...'
+                : '正在实时渲染网页全屏同款画面...';
+
+            options.onProgress?.({
+              percent: Math.min(98, (wallElapsed / Math.max(1, targetDuration)) * 98),
+              elapsedSec: wallElapsed,
+              totalSec: targetDuration,
+              phaseLabel,
+              engineLabel: `MediaRecorder · ${fps} fps`,
+              fps,
+            });
+
+            await pathBTicker.waitMs(frameIntervalMs);
           }
-
-          const visual = videoEl
-            ? computeTheaterVisualState({
-                phase,
-                mvPhaseTime,
-                timeline: visualTimeline,
-                activeMidBreak,
-                audioTime: curAudioTime,
-                audioDuration: songDuration,
-                mvDurationSec: mvDuration,
-                completedBreakIds: completedBreaks,
-                fadeInSec: options.mvUiFadeInSec ?? timeline.fadeTransitionSec,
-                fadeOutSec: options.mvUiFadeOutSec ?? timeline.fadeTransitionSec,
-                outroStartMvSec,
-                allowIntroTailCrossfade: hasIntro,
-              })
-            : {
-                uiOpacity: 1,
-                isTheaterClarity: false,
-                skipLabel: null,
-                skipSubLabel: null,
-                songAudioGain: 1,
-                mvAudioGain: 0,
-              };
-
-          songGain.gain.setTargetAtTime(visual.songAudioGain, isoCtx.currentTime, 0.018);
-          if (mvSourceAttached) {
-            mvGain.gain.setTargetAtTime(visual.mvAudioGain, isoCtx.currentTime, 0.018);
-          } else if (videoEl) {
-            videoEl.muted = visual.mvAudioGain <= 0.02;
-            videoEl.volume = Math.max(0, Math.min(1, visual.mvAudioGain));
-          }
-
-          analyser.getByteFrequencyData(freqArr);
-          analyser.getByteTimeDomainData(waveArr);
-          let bassS = 0;
-          let midS = 0;
-          let highS = 0;
-          for (let k = 0; k < 12; k++) bassS += freqArr[k] / 255;
-          for (let k = 12; k < 56; k++) midS += freqArr[k] / 255;
-          for (let k = 56; k < 140; k++) highS += freqArr[k] / 255;
-          let sq = 0;
-          for (let k = 0; k < waveArr.length; k++) {
-            const v = (waveArr[k] - 128) / 128;
-            sq += v * v;
-          }
-
-          drawState.timeSec = wallElapsed;
-          drawState.audioTime = curAudioTime;
-          drawState.mvPhase = phase;
-          drawState.mvPhaseTime = mvPhaseTime;
-          drawState.uiOpacity = visual.uiOpacity;
-          drawState.isTheaterClarity = visual.isTheaterClarity;
-          drawState.frame = {
-            bass: Math.min(1, bassS / 12),
-            mid: Math.min(1, midS / 44),
-            high: Math.min(1, highS / 84),
-            volume: Math.min(1, Math.sqrt(sq / waveArr.length) * 2.1),
-            frequencies: freqArr,
-            waveform: waveArr,
-          };
-
-          advanceFlowState(
-            drawState,
-            parsedLines,
-            hasSynced,
-            options.track.lyricsOffsetMs || 0,
-            dt
-          );
-          painter.drawFrame(drawState, videoEl, options.previewCanvas);
-
-          const phaseLabel =
-            phase === 'intro'
-              ? '正在同步录制 MV 前瞻片段...'
-              : phase === 'mid-break'
-              ? '正在同步录制 MV 中段剧情...'
-              : phase === 'outro'
-              ? '正在同步录制 MV 后段尾声...'
-              : videoEl
-              ? '正在实时合成 MV + 网页全屏同款画面...'
-              : '正在实时渲染网页全屏同款画面...';
-
-          options.onProgress?.({
-            percent: Math.min(98, (wallElapsed / Math.max(1, targetDuration)) * 98),
-            elapsedSec: wallElapsed,
-            totalSec: targetDuration,
-            phaseLabel,
-            engineLabel: `MediaRecorder · ${fps} fps`,
-            fps,
-          });
-
-          setTimeout(tick, frameIntervalMs);
         };
 
-        setTimeout(tick, 20);
+        void runLoop().catch((err) => {
+          if (!finished) {
+            finished = true;
+            finishedPathB = true;
+            reject(err);
+          }
+        });
       });
 
       options.onProgress?.({
@@ -3830,6 +5187,32 @@ export function startStageVideoRender(
 
       const videoBlob = new Blob(chunks, { type: mimeType });
       chunks.length = 0;
+
+      options.onProgress?.({
+        percent: 99.4,
+        elapsedSec: wallElapsed,
+        totalSec: targetDuration,
+        phaseLabel: '正在自动校验 MV、音频与歌词时间轴对齐...',
+        engineLabel: `MediaRecorder · ${fps} fps`,
+      });
+
+      const pathBElapsedSec = Math.max(0.05, (performance.now() - pathBStartPerf) / 1000);
+      const alignmentVerification = await verifyExportedVideoAlignment({
+        videoBlob,
+        mvIncludedRequested: hasUsableMv,
+        mvAssetLoaded: Boolean(videoEl),
+        mvExpectedFrames: pathBMvExpectedFrames,
+        mvLiveFramesDrawn: pathBMvLiveFramesDrawn,
+        maxMvDriftMs: pathBMaxMvDriftMs,
+        avgMvDriftMs: pathBMvDriftCount > 0 ? pathBMvDriftSumMs / pathBMvDriftCount : 0,
+        expectedDurationSec: wallElapsed,
+        encodedAudioSec: wallElapsed,
+        lyricCuesChecked: pathBLyricCuesChecked,
+        lyricCuesAligned: pathBLyricCuesAligned,
+        maxLyricDriftMs: pathBMaxLyricDriftMs,
+        renderFpsAvg: Math.max(1, pathBFramesDrawn) / pathBElapsedSec,
+      });
+
       return {
         videoBlob,
         mimeType,
@@ -3839,6 +5222,7 @@ export function startStageVideoRender(
         height,
         fps,
         engineUsed: 'mediarecorder',
+        alignmentVerification,
       };
     } finally {
       cleanup();

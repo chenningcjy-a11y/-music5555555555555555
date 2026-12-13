@@ -1,6 +1,13 @@
-import { MDX_MODEL_CONFIG } from '../../audio/mdxDsp';
+import {
+  encodeStereoWav,
+  getPresetRefineDefaults,
+  MDX_MODEL_CONFIG,
+} from '../../audio/mdxDsp';
+import { StemServiceKind } from '../../types/ai';
 import {
   SeparationEngineMode,
+  StemSeparationQuality,
+  StemSeparationRefineOptions,
   TrackMetadata,
   TrackStemsRecord,
 } from '../../types/music';
@@ -53,16 +60,7 @@ export interface ServerStemJobDto {
   instrumentalReady: boolean;
   vocalSizeBytes?: number;
   instrumentalSizeBytes?: number;
-}
-
-function base64ToBlob(base64: string, mimeType = 'audio/wav'): Blob {
-  const clean = base64.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, '');
-  const binary = atob(clean);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mimeType });
+  refineOptions?: StemSeparationRefineOptions;
 }
 
 export interface TrackSeparationPreflight {
@@ -70,13 +68,20 @@ export interface TrackSeparationPreflight {
   format: string;
   fileSizeBytes: number;
   durationSec: number;
+  serviceId?: string;
   serviceName: string;
-  serviceKind: 'builtin-mdx' | 'remote-demucs-http' | 'none';
+  serviceKind: StemServiceKind;
+  aiProviderId?: string;
+  qualityPreset?: StemSeparationQuality;
   error?: string;
 }
 
 export async function checkStemSeparationPreflight(
-  track: TrackMetadata | null
+  track: TrackMetadata | null,
+  options?: {
+    serviceIdOverride?: string;
+    aiProviderIdOverride?: string;
+  }
 ): Promise<TrackSeparationPreflight> {
   if (!track) {
     return {
@@ -128,9 +133,8 @@ export async function checkStemSeparationPreflight(
   }
 
   const stemConfig = await fetchStemServices();
-  const active = stemConfig.services.find(
-    (s) => s.id === stemConfig.activeStemServiceId
-  );
+  const targetId = options?.serviceIdOverride || stemConfig.activeStemServiceId;
+  const active = stemConfig.services.find((s) => s.id === targetId);
 
   if (!active || !active.enabled || active.kind === 'none') {
     return {
@@ -138,10 +142,11 @@ export async function checkStemSeparationPreflight(
       format: fmt,
       fileSizeBytes: track.fileSize,
       durationSec: track.duration,
+      serviceId: active?.id,
       serviceName: active?.name || '未配置',
       serviceKind: 'none',
       error:
-        '尚未启用任何独立音源分离服务（DeepSeek 等文本模型无法直接分离音轨）。请前往「API 服务管理」开启内置 UVR MDX-Net 或配置外部 Demucs / Spleeter 服务。',
+        '尚未启用任何独立音源分离服务。请前往「API 服务管理」开启内置 UVR MDX-Net、自定义 AI 声学协同分离，或配置自定义 HTTP 分离服务。',
     };
   }
 
@@ -151,9 +156,10 @@ export async function checkStemSeparationPreflight(
       format: fmt,
       fileSizeBytes: track.fileSize,
       durationSec: track.duration,
+      serviceId: active.id,
       serviceName: active.name,
       serviceKind: active.kind,
-      error: `外部音源分离服务「${active.name}」尚未配置 Base URL。`,
+      error: `外部 / 自定义 HTTP 分离服务「${active.name}」尚未配置 Base URL。`,
     };
   }
 
@@ -162,8 +168,11 @@ export async function checkStemSeparationPreflight(
     format: fmt,
     fileSizeBytes: track.fileSize,
     durationSec: track.duration,
+    serviceId: active.id,
     serviceName: active.name,
     serviceKind: active.kind,
+    aiProviderId: options?.aiProviderIdOverride ?? active.aiProviderId,
+    qualityPreset: active.qualityPreset || 'balanced',
   };
 }
 
@@ -182,13 +191,11 @@ export async function hasWorkingWebGpu(): Promise<boolean> {
 
 export async function resolveEffectiveSeparationBackend(
   mode: SeparationEngineMode,
-  serviceKind: 'builtin-mdx' | 'remote-demucs-http' | 'none'
+  serviceKind: StemServiceKind
 ): Promise<'server' | 'local-worker' | 'remote-demucs-http'> {
   if (serviceKind === 'remote-demucs-http') return 'remote-demucs-http';
   if (mode === 'local') return 'local-worker';
   if (mode === 'server') return 'server';
-  // In 'auto' mode: use local Web Worker ONLY if real WebGPU hardware acceleration is present;
-  // otherwise prefer persistent backend queue (survives page refreshes, handles concurrency safely).
   const gpuReady = await hasWorkingWebGpu();
   return gpuReady ? 'local-worker' : 'server';
 }
@@ -235,10 +242,242 @@ export async function decodeAudioBlobTo44kStereo(
   };
 }
 
+export interface AcousticSeparationMetrics {
+  peakDb: number;
+  rmsDb: number;
+  dynamicCrestDb: number;
+  stereoWidthRatio: number;
+  subBassRatio: number;
+  highAirRatio: number;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(
+      String.fromCharCode(...bytes.subarray(i, Math.min(i + chunkSize, bytes.length)))
+    );
+  }
+  return btoa(parts.join(''));
+}
+
+export function computeAcousticMetricsFromStereo(
+  left: Float32Array,
+  right: Float32Array
+): AcousticSeparationMetrics {
+  const len = Math.min(left.length, right.length);
+  if (len === 0) {
+    return {
+      peakDb: -60,
+      rmsDb: -60,
+      dynamicCrestDb: 0,
+      stereoWidthRatio: 0.25,
+      subBassRatio: 0.2,
+      highAirRatio: 0.15,
+    };
+  }
+
+  const step = Math.max(1, Math.floor(len / 90_000));
+  let peak = 0;
+  let midSq = 0;
+  let sideSq = 0;
+  let subSq = 0;
+  let airSq = 0;
+  let totalSq = 0;
+  let lpState = 0;
+  let prevMid = 0;
+  let count = 0;
+
+  for (let i = 0; i < len; i += step) {
+    const l = left[i];
+    const r = right[i];
+    const absL = l < 0 ? -l : l;
+    const absR = r < 0 ? -r : r;
+    if (absL > peak) peak = absL;
+    if (absR > peak) peak = absR;
+
+    const mid = 0.5 * (l + r);
+    const side = 0.5 * (l - r);
+    midSq += mid * mid;
+    sideSq += side * side;
+    totalSq += 0.5 * (l * l + r * r);
+
+    // Simple 1-pole approximation for sub-bass vs high-frequency energy
+    lpState = lpState * 0.94 + mid * 0.06;
+    const diff = mid - prevMid;
+    prevMid = mid;
+    subSq += lpState * lpState;
+    airSq += diff * diff;
+    count++;
+  }
+
+  const rms = Math.sqrt(totalSq / Math.max(1, count));
+  const peakDb = Number((20 * Math.log10(Math.max(1e-5, peak))).toFixed(1));
+  const rmsDb = Number((20 * Math.log10(Math.max(1e-5, rms))).toFixed(1));
+  const dynamicCrestDb = Number(Math.max(0, peakDb - rmsDb).toFixed(1));
+  const stereoWidthRatio = Number(
+    (Math.sqrt(sideSq) / Math.max(1e-6, Math.sqrt(midSq) + Math.sqrt(sideSq))).toFixed(3)
+  );
+  const subBassRatio = Number(
+    Math.min(1, Math.sqrt(subSq / Math.max(1, totalSq))).toFixed(3)
+  );
+  const highAirRatio = Number(
+    Math.min(1, Math.sqrt(airSq / Math.max(1, totalSq))).toFixed(3)
+  );
+
+  return {
+    peakDb,
+    rmsDb,
+    dynamicCrestDb,
+    stereoWidthRatio,
+    subBassRatio,
+    highAirRatio,
+  };
+}
+
+async function extractCompactSeparationTelemetryAndClip(
+  audioBlob: Blob,
+  includeAudioClip: boolean
+): Promise<{
+  metrics: AcousticSeparationMetrics;
+  audioBase64?: string;
+  audioMimeType?: string;
+}> {
+  const arr = await audioBlob.arrayBuffer();
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    const decoded = await ctx.decodeAudioData(arr.slice(0));
+    const ch0 = decoded.getChannelData(0);
+    const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : ch0;
+    const metrics = computeAcousticMetricsFromStereo(ch0, ch1);
+
+    if (!includeAudioClip) {
+      return { metrics };
+    }
+
+    const clipSec = Math.min(18, decoded.duration);
+    const targetRate = 22050;
+    const targetSamples = Math.max(1, Math.floor(clipSec * targetRate));
+    const startOffset = decoded.duration > 40 ? 15 : 0;
+
+    const offline = new OfflineAudioContext(2, targetSamples, targetRate);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0, startOffset, clipSec);
+    const rendered = await offline.startRendering();
+
+    const wavBuf = encodeStereoWav(
+      rendered.getChannelData(0),
+      rendered.getChannelData(1),
+      targetRate
+    );
+    return {
+      metrics,
+      audioBase64: uint8ToBase64(wavBuf),
+      audioMimeType: 'audio/wav',
+    };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+export async function requestAiSeparationPlan(params: {
+  track: TrackMetadata;
+  audioBlob: Blob;
+  providerId?: string;
+  qualityPreset: StemSeparationQuality;
+  includeAudioClip: boolean;
+  signal?: AbortSignal;
+}): Promise<{
+  refineOptions: StemSeparationRefineOptions;
+  providerName: string;
+  modelUsed: string;
+  usedAudioInput: boolean;
+}> {
+  const { metrics, audioBase64, audioMimeType } =
+    await extractCompactSeparationTelemetryAndClip(
+      params.audioBlob,
+      params.includeAudioClip
+    );
+
+  const res = await fetch('/api/ai/tasks/stem-separation-plan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      providerId: params.providerId,
+      qualityPreset: params.qualityPreset,
+      acousticMetrics: metrics,
+      audioBase64,
+      audioMimeType,
+      trackInfo: {
+        title: params.track.title,
+        artist: params.track.artist,
+        album: params.track.album,
+        duration: params.track.duration,
+        format: params.track.format,
+        sampleRate: params.track.sampleRate,
+        bitrate: params.track.bitrate,
+        lyricsSnippet: params.track.lyricsRaw?.slice(0, 800),
+      },
+    }),
+    signal: params.signal,
+  });
+
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.profile) {
+    throw new Error(json.error || `AI 声学分离规划失败 (${res.status})`);
+  }
+
+  const presetDefaults = getPresetRefineDefaults(params.qualityPreset);
+  const p = json.profile as Record<string, unknown>;
+  const refineOptions: StemSeparationRefineOptions = {
+    qualityPreset: params.qualityPreset,
+    subBassCutoffHz:
+      typeof p.subBassCutoffHz === 'number'
+        ? p.subBassCutoffHz
+        : presetDefaults.subBassCutoffHz,
+    bleedSuppression:
+      typeof p.bleedSuppression === 'number'
+        ? p.bleedSuppression
+        : presetDefaults.bleedSuppression,
+    centerVocalFocus:
+      typeof p.centerVocalFocus === 'number'
+        ? p.centerVocalFocus
+        : presetDefaults.centerVocalFocus,
+    deEsserStrength:
+      typeof p.deEsserStrength === 'number'
+        ? p.deEsserStrength
+        : presetDefaults.deEsserStrength,
+    reverbTailKeep:
+      typeof p.reverbTailKeep === 'number'
+        ? p.reverbTailKeep
+        : presetDefaults.reverbTailKeep,
+    overlapSamples: presetDefaults.overlapSamples,
+    aiProviderName: String(json.providerName || '自定义 AI'),
+    aiModelUsed: String(json.modelUsed || ''),
+    aiAdvisorSummary:
+      typeof p.reasoning === 'string' ? p.reasoning : undefined,
+  };
+
+  return {
+    refineOptions,
+    providerName: String(json.providerName || '自定义 AI'),
+    modelUsed: String(json.modelUsed || ''),
+    usedAudioInput: Boolean(json.usedAudioInput),
+  };
+}
+
 export async function submitServerStemJob(params: {
   taskId: string;
   track: TrackMetadata;
   audioBlob: Blob;
+  refineOptions?: StemSeparationRefineOptions;
   signal?: AbortSignal;
 }): Promise<ServerStemJobDto> {
   const ext = (params.track.format || 'bin').toLowerCase();
@@ -249,6 +488,9 @@ export async function submitServerStemJob(params: {
     title: params.track.title,
     artist: params.track.artist,
   });
+  if (params.refineOptions) {
+    qs.set('refine', JSON.stringify(params.refineOptions));
+  }
 
   const res = await fetch(`/api/stems/separate?${qs.toString()}`, {
     method: 'POST',
@@ -318,6 +560,9 @@ export async function downloadServerStemsAndSave(params: {
   jobId: string;
   trackId: string;
   duration: number;
+  refineOptions?: StemSeparationRefineOptions;
+  customModelId?: string;
+  customModelName?: string;
   signal?: AbortSignal;
 }): Promise<TrackStemsRecord> {
   const [vocalRes, instRes] = await Promise.all([
@@ -338,15 +583,23 @@ export async function downloadServerStemsAndSave(params: {
     instRes.blob(),
   ]);
 
+  const modelName = params.customModelName
+    ? params.customModelName
+    : params.refineOptions?.aiProviderName
+    ? `${params.refineOptions.aiProviderName} 协同 + ${MDX_MODEL_CONFIG.name}`
+    : MDX_MODEL_CONFIG.name;
+
   const record: TrackStemsRecord = {
     trackId: params.trackId,
     vocalBlob,
     instrumentalBlob,
-    modelId: MDX_MODEL_CONFIG.id,
-    modelName: MDX_MODEL_CONFIG.name,
+    modelId: params.customModelId || MDX_MODEL_CONFIG.id,
+    modelName,
     engineUsed: 'server-onnx',
     duration: params.duration,
     createdAt: Date.now(),
+    qualityPreset: params.refineOptions?.qualityPreset,
+    aiAdvisorSummary: params.refineOptions?.aiAdvisorSummary,
   };
 
   await saveTrackStems(record);
@@ -354,7 +607,9 @@ export async function downloadServerStemsAndSave(params: {
 }
 
 export async function executeRemoteDemucsSeparation(params: {
+  taskId?: string;
   track: TrackMetadata;
+  serviceId?: string;
   serviceName: string;
   signal?: AbortSignal;
 }): Promise<TrackStemsRecord> {
@@ -364,37 +619,33 @@ export async function executeRemoteDemucsSeparation(params: {
   }
 
   const ext = (params.track.format || 'wav').toLowerCase();
-  const res = await fetch(
-    `/api/ai/stem-remote/separate?filename=${encodeURIComponent(
-      `${params.track.title}.${ext}`
-    )}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: audioBlob,
-      signal: params.signal,
-    }
-  );
+  const qs = new URLSearchParams({
+    filename: `${params.track.title}.${ext}`,
+    trackId: params.track.id,
+    title: params.track.title,
+    artist: params.track.artist,
+  });
+  if (params.taskId) qs.set('taskId', params.taskId);
+  if (params.serviceId) qs.set('serviceId', params.serviceId);
+
+  const res = await fetch(`/api/ai/stem-remote/separate?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: audioBlob,
+    signal: params.signal,
+  });
 
   const json = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  if (!res.ok || !json.jobId) {
     throw new Error(json.error || `外部分离服务失败 (${res.status})`);
   }
 
-  const vocalBlob = base64ToBlob(json.vocalBase64, 'audio/wav');
-  const instrumentalBlob = base64ToBlob(json.instrumentalBase64, 'audio/wav');
-
-  const record: TrackStemsRecord = {
+  return await downloadServerStemsAndSave({
+    jobId: json.jobId,
     trackId: params.track.id,
-    vocalBlob,
-    instrumentalBlob,
-    modelId: 'remote-demucs',
-    modelName: params.serviceName,
-    engineUsed: 'server-onnx',
     duration: params.track.duration,
-    createdAt: Date.now(),
-  };
-
-  await saveTrackStems(record);
-  return record;
+    customModelId: 'remote-demucs',
+    customModelName: String(json.serviceName || params.serviceName),
+    signal: params.signal,
+  });
 }

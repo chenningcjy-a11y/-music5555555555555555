@@ -28,6 +28,7 @@ import {
 } from '../../services/ai';
 import { LyricsAiAction, LyricsAiResponse } from '../../services/ai/lyricsAiService';
 import { AudioAnalysisResult, DspPlanResponse } from '../../types/ai';
+import { StemSeparationQuality } from '../../types/music';
 import { formatFileSize, formatTime } from '../../utils/constants';
 import { LyricsSearchModal } from '../lyrics/LyricsSearchModal';
 
@@ -79,6 +80,7 @@ export const AiToolboxTab: React.FC = () => {
   const [targetTrackId, setTargetTrackId] = useState<string>('');
   const [pinnedTarget, setPinnedTarget] = useState(false);
   const [preflight, setPreflight] = useState<TrackSeparationPreflight | null>(null);
+  const [stemQuality, setStemQuality] = useState<StemSeparationQuality>('balanced');
 
   useEffect(() => {
     if (!pinnedTarget && currentTrack?.id) {
@@ -122,7 +124,14 @@ export const AiToolboxTab: React.FC = () => {
   useEffect(() => {
     let active = true;
     checkStemSeparationPreflight(targetTrack).then((res) => {
-      if (active) setPreflight(res);
+      if (active) {
+        setPreflight(res);
+        if (res.qualityPreset) {
+          setStemQuality(res.qualityPreset);
+        } else if (res.serviceKind === 'custom-ai-hybrid') {
+          setStemQuality('ultra-clean');
+        }
+      }
     });
     return () => {
       active = false;
@@ -411,6 +420,33 @@ export const AiToolboxTab: React.FC = () => {
             )}
           </div>
 
+          {selectedProviderId === '__builtin_gemini__' && (
+            <div className="flex flex-wrap items-center gap-2 text-xs pt-0.5">
+              <span className="text-white/55">内置双模型直切：</span>
+              {[
+                { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+                { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite' },
+              ].map((item) => {
+                const active =
+                  selectedModel === item.id || selectedModel.startsWith(`${item.id}::`);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSelectedModel(item.id)}
+                    className={`px-3 py-1 rounded-xl border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-sky-400/20 border-sky-300/60 text-white font-semibold'
+                        : 'bg-black/25 border-white/12 text-white/70 hover:text-white hover:bg-white/10'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/55">
             <span>
               {activeCapabilities.audioInputAnalysis
@@ -502,6 +538,26 @@ export const AiToolboxTab: React.FC = () => {
               <span className="text-white font-medium truncate block mt-1.5">
                 {preflight?.serviceName || '未配置'}
               </span>
+              {preflight?.ok && preflight.serviceKind !== 'remote-demucs-http' && (
+                <select
+                  value={stemQuality}
+                  onChange={(e) =>
+                    setStemQuality(e.target.value as StemSeparationQuality)
+                  }
+                  aria-label="选择分离精细度"
+                  className="mt-1.5 w-full bg-white/8 border border-white/12 rounded-lg px-2 py-1 text-[11px] text-white outline-none cursor-pointer"
+                >
+                  <option value="balanced" className="bg-[#180713] text-white">
+                    精细度：均衡标准
+                  </option>
+                  <option value="ultra-clean" className="bg-[#180713] text-white">
+                    精细度：高纯净降噪
+                  </option>
+                  <option value="preserve-harmony" className="bg-[#180713] text-white">
+                    精细度：保留和声混响
+                  </option>
+                </select>
+              )}
             </div>
           </div>
 
@@ -528,7 +584,9 @@ export const AiToolboxTab: React.FC = () => {
                 disabled={!preflight?.ok || !targetTrack}
                 onClick={async () => {
                   if (!targetTrack) return;
-                  await enqueueStemSeparationTask(targetTrack);
+                  await enqueueStemSeparationTask(targetTrack, {
+                    qualityPreset: stemQuality,
+                  });
                 }}
                 className="min-h-[42px] px-5 py-2.5 rounded-xl text-xs font-semibold text-white flex items-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
@@ -637,7 +695,13 @@ export const AiToolboxTab: React.FC = () => {
           )}
 
           {targetStemMeta && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-white/10">
+            <div className="space-y-3 pt-2 border-t border-white/10">
+              {targetStemMeta.aiAdvisorSummary && (
+                <p className="text-xs text-fuchsia-200/85 bg-fuchsia-500/10 border border-fuchsia-400/20 rounded-xl px-3 py-2">
+                  AI 声学协同策略：{targetStemMeta.aiAdvisorSummary}
+                </p>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <div className="flex justify-between text-xs">
                   <span className="text-fuchsia-200 font-medium">Vocal · 人声音量</span>
@@ -678,6 +742,7 @@ export const AiToolboxTab: React.FC = () => {
                   className="lumina-range w-full"
                 />
               </div>
+            </div>
             </div>
           )}
         </section>

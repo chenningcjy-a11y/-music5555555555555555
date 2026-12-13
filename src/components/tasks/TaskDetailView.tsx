@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Clock,
@@ -16,10 +17,12 @@ import {
   Pause,
   Play,
   RotateCcw,
+  ShieldCheck,
   Square,
   Trash2,
   Volume2,
 } from 'lucide-react';
+import { useConfirmDialog } from '../../context/ConfirmDialogContext';
 import { useMusic } from '../../context/MusicContext';
 import { useTaskCenter } from '../../context/TaskCenterContext';
 import { getTrackStems } from '../../services/storage';
@@ -90,6 +93,7 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
     pauseMainPlayer,
     showToast,
   } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
   const {
     pauseTask,
     resumeTask,
@@ -98,6 +102,7 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
     downloadMvExportResult,
     deleteTaskRecord,
     deleteTaskStemResult,
+    deleteTaskMvExportResult,
   } = useTaskCenter();
 
   const [stemRecord, setStemRecord] = useState<TrackStemsRecord | null>(null);
@@ -231,7 +236,19 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
             task.status === 'paused') && (
             <button
               type="button"
-              onClick={() => void cancelTask(task.id)}
+              onClick={async () => {
+                const ok = await confirmDanger({
+                  title: '取消当前任务',
+                  message: `确定要取消任务「${baseTitle}」吗？`,
+                  detail:
+                    task.category === 'mv_export'
+                      ? '取消后将终止合成并清理临时导出断点。'
+                      : '取消后当前处理进度将不会保留。',
+                  confirmLabel: '确认取消任务',
+                  tone: 'warning',
+                });
+                if (ok) await cancelTask(task.id);
+              }}
               className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-600/85 hover:bg-rose-500 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Square className="w-3.5 h-3.5" fill="currentColor" />
@@ -245,7 +262,23 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
             task.status === 'cancelled') && (
             <button
               type="button"
-              onClick={() => void retryTask(task.id)}
+              onClick={async () => {
+                if (
+                  task.category === 'mv_export' &&
+                  task.status === 'interrupted' &&
+                  task.hasResumableCheckpoint
+                ) {
+                  const ok = await confirmDanger({
+                    title: '放弃断点并从头重新导出',
+                    message: `当前任务已有 ${task.progress}% 的断点缓存，确定要清空断点从头重新导出吗？`,
+                    detail: '如果只是接着刚才继续下载，请点击「继续导出」。',
+                    confirmLabel: '确认从头导出',
+                    tone: 'warning',
+                  });
+                  if (!ok) return;
+                }
+                await retryTask(task.id);
+              }}
               className={
                 task.category === 'mv_export' && task.status === 'interrupted'
                   ? 'min-h-[40px] px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap'
@@ -275,6 +308,16 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
           <button
             type="button"
             onClick={async () => {
+              const ok = await confirmDanger({
+                title: '删除任务记录',
+                message: `确定要删除任务「${baseTitle}」的历史记录吗？`,
+                detail:
+                  task.category === 'mv_export'
+                    ? '删除后将同时清理该任务关联的导出 MV 成品与断点缓存；曲库中的原曲和原始 MV 视频保留。'
+                    : '仅删除该任务记录，曲库中的原始歌曲不会被删除。',
+                confirmLabel: '确认删除',
+              });
+              if (!ok) return;
               await deleteTaskRecord(task.id);
               onBack();
             }}
@@ -474,17 +517,53 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
             </div>
 
             {task.status === 'completed' && task.mvExportResult && (
-              <button
-                type="button"
-                onClick={() => void downloadMvExportResult(task.id)}
-                className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-                style={{
-                  background: `linear-gradient(135deg, ${activePalette.primary}, ${activePalette.secondary})`,
-                }}
-              >
-                <Download className="w-4 h-4" />
-                <span>下载导出文件</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!task.mvExportResult.cacheDeletedAt ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void downloadMvExportResult(task.id)}
+                      className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      style={{
+                        background: `linear-gradient(135deg, ${activePalette.primary}, ${activePalette.secondary})`,
+                      }}
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>下载导出文件</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const sizeLabel =
+                          task.mvExportResult && task.mvExportResult.sizeBytes > 0
+                            ? formatFileSize(task.mvExportResult.sizeBytes)
+                            : '缓存文件';
+                        const ok = await confirmDanger({
+                          title: '删除已下载的 MV 成品',
+                          message: `确定要删除「${task.mvExportResult?.fileName || baseTitle}」（${sizeLabel}）吗？`,
+                          detail:
+                            '删除后将立即释放该导出文件占用的本地存储与内存，不再占用浏览器空间；曲库中的原曲与原始 MV 源文件保留。',
+                          confirmLabel: '确认删除并释放内存',
+                        });
+                        if (ok) await deleteTaskMvExportResult(task.id);
+                      }}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs font-medium text-rose-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>删除已下载 MV（释放内存）</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void retryTask(task.id)}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/16 border border-white/15 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>缓存已删除 · 重新导出 MV</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -532,26 +611,134 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
             </div>
           )}
 
-          {task.hasResumableCheckpoint &&
-            (task.status === 'paused' || task.status === 'interrupted') && (
-              <div className="rounded-2xl bg-amber-500/10 border border-amber-400/25 px-4 py-3 text-xs text-amber-100 leading-relaxed">
-                已检测到本地持久化的 WebCodecs 编码关键帧断点（{task.progress}%）。点击上方「继续导出」即可从上次中断的关键帧无缝续传，无需重新渲染已完成段落。
-              </div>
-            )}
+          {(task.status === 'paused' || task.status === 'interrupted') && (
+            <div className="rounded-2xl bg-amber-500/10 border border-amber-400/25 px-4 py-3 text-xs text-amber-100 leading-relaxed">
+              {task.hasResumableCheckpoint
+                ? `已校验本地 WebCodecs 编码断点（${task.progress}%${
+                    task.mvExportConfig?.includeMvInVideo ? ' · 确认已载入 MV 视频流' : ''
+                  }）。点击上方「继续导出」即可从断点无缝续传。`
+                : '暂未检测到已载入完整 MV 的有效断点。点击上方「继续导出」将自动清理无效缓存并重新从头合成（强制载入 MV），确保成片必含完整 MV 画面。'}
+            </div>
+          )}
 
           {task.status === 'completed' && task.mvExportResult && (
             <div className="space-y-3">
-              <div className="rounded-2xl bg-emerald-500/10 border border-emerald-400/25 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-100">
+              <div
+                className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                  task.mvExportResult.cacheDeletedAt
+                    ? 'bg-white/[0.04] border-white/12 text-white/70'
+                    : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-100'
+                }`}
+              >
                 <span className="font-medium truncate">
-                  成品文件：{task.mvExportResult.fileName}
+                  {task.mvExportResult.cacheDeletedAt
+                    ? `原成品：${task.mvExportResult.fileName}（本地缓存已删除，已释放内存）`
+                    : `成品文件：${task.mvExportResult.fileName}`}
                 </span>
-                <span className="font-mono-tabular text-emerald-200/85 shrink-0">
+                <span className="font-mono-tabular opacity-85 shrink-0">
                   {task.mvExportResult.width}×{task.mvExportResult.height} ·{' '}
                   {task.mvExportResult.fps} fps ·{' '}
                   {formatTime(task.mvExportResult.durationSec)} ·{' '}
-                  {formatFileSize(task.mvExportResult.sizeBytes)}
+                  {task.mvExportResult.cacheDeletedAt
+                    ? '已释放内存'
+                    : formatFileSize(task.mvExportResult.sizeBytes)}
                 </span>
               </div>
+
+              {task.mvExportResult.alignmentVerification && (() => {
+                const v = task.mvExportResult!.alignmentVerification!;
+                const isFailed = v.status === 'failed';
+                const isWarn = v.status === 'warning';
+                const boxClass = isFailed
+                  ? 'bg-rose-500/10 border-rose-400/30 text-rose-100'
+                  : isWarn
+                  ? 'bg-amber-500/10 border-amber-400/30 text-amber-100'
+                  : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-100';
+                const badgeClass = isFailed
+                  ? 'bg-rose-500/20 text-rose-200 border-rose-400/35'
+                  : isWarn
+                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/35'
+                  : 'bg-emerald-500/20 text-emerald-200 border-emerald-400/35';
+                const badgeText = isFailed
+                  ? '校验未通过'
+                  : isWarn
+                  ? '存在轻微偏差'
+                  : '对齐校验通过';
+                return (
+                  <div className={`rounded-2xl border p-4 space-y-3 ${boxClass}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        {isFailed ? (
+                          <AlertCircle className="w-4 h-4 text-rose-300 shrink-0" />
+                        ) : isWarn ? (
+                          <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                        ) : (
+                          <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0" />
+                        )}
+                        <span>MV / 音频 / 歌词自动对齐校验报告</span>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-lg border text-[11px] font-medium ${badgeClass}`}
+                      >
+                        {badgeText}
+                      </span>
+                    </div>
+
+                    <p className="text-xs opacity-90">{v.summary}</p>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
+                      <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-2">
+                        <span className="text-white/45 block">MV 画面装载率</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {v.mvIncludedRequested ? `${v.mvFrameCoveragePct}%` : '纯舞台'}
+                        </span>
+                      </div>
+                      <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-2">
+                        <span className="text-white/45 block">MV 同步偏差</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {v.mvIncludedRequested
+                            ? `${v.avgMvDriftMs} / ${v.maxMvDriftMs} ms`
+                            : '—'}
+                        </span>
+                      </div>
+                      <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-2">
+                        <span className="text-white/45 block">音画时长差</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {v.audioVideoDeltaMs} ms
+                        </span>
+                      </div>
+                      <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-2">
+                        <span className="text-white/45 block">同步歌词踩点</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {v.lyricCuesChecked > 0
+                            ? `${v.lyricCuesAligned}/${v.lyricCuesChecked} (${v.maxLyricDriftMs}ms)`
+                            : '无时间轴'}
+                        </span>
+                      </div>
+                      <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-2">
+                        <span className="text-white/45 block">容器实测时长</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {v.containerDurationSec}s / {v.expectedDurationSec}s
+                        </span>
+                      </div>
+                      <div className="rounded-xl bg-black/25 border border-white/10 px-2.5 py-2">
+                        <span className="text-white/45 block">平均渲染速率</span>
+                        <span className="font-mono-tabular font-semibold text-white">
+                          {v.renderFpsAvg} fps
+                        </span>
+                      </div>
+                    </div>
+
+                    {v.notes.length > 0 && (
+                      <ul className="space-y-1 text-[11px] text-white/80 list-disc list-inside">
+                        {v.notes.map((n, idx) => (
+                          <li key={idx}>{n}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })()}
 
               {task.mvExportResult.manifestPaths &&
                 task.mvExportResult.manifestPaths.length > 0 && (
@@ -614,7 +801,15 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => void deleteTaskStemResult(task.id)}
+                  onClick={async () => {
+                    const ok = await confirmDanger({
+                      title: '删除分离音轨结果',
+                      message: `确定要删除「${baseTitle}」的人声与伴奏分离缓存吗？`,
+                      detail: '删除后将释放分离 WAV 音轨占用的本地存储与内存，曲库原曲仍保留。',
+                      confirmLabel: '确认删除分离结果',
+                    });
+                    if (ok) await deleteTaskStemResult(task.id);
+                  }}
                   className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/25 text-xs text-rose-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -646,7 +841,32 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="space-y-4">
+              {(task.stemMeta?.qualityPreset ||
+                task.stemMeta?.aiAdvisorSummary ||
+                stemRecord.aiAdvisorSummary) && (
+                <div className="rounded-2xl bg-fuchsia-500/10 border border-fuchsia-400/25 px-4 py-3 text-xs text-fuchsia-100/90 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 font-medium text-white">
+                    <span>声学分离优化方案</span>
+                    {task.stemMeta?.qualityPreset && (
+                      <span className="px-2 py-0.5 rounded-md bg-white/10 text-[11px] font-mono-tabular">
+                        {task.stemMeta.qualityPreset === 'ultra-clean'
+                          ? '高纯净降噪 (高重叠窗)'
+                          : task.stemMeta.qualityPreset === 'preserve-harmony'
+                          ? '保留和声与空间混响'
+                          : '均衡标准'}
+                      </span>
+                    )}
+                  </div>
+                  {(task.stemMeta?.aiAdvisorSummary || stemRecord.aiAdvisorSummary) && (
+                    <p className="text-fuchsia-100/80 leading-relaxed">
+                      {task.stemMeta?.aiAdvisorSummary || stemRecord.aiAdvisorSummary}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Vocal Track */}
               <div className="rounded-2xl bg-gradient-to-br from-fuchsia-500/[0.12] to-transparent border border-fuchsia-400/25 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
@@ -744,6 +964,7 @@ export const TaskDetailView: React.FC<TaskDetailViewProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
             </div>
           )}
         </section>

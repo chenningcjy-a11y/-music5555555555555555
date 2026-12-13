@@ -18,10 +18,18 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { audioEngine } from '../../audio/AudioEngine';
+import { BUILTIN_GEMINI_PROVIDER_ID, useAi } from '../../context/AiContext';
+import { useConfirmDialog } from '../../context/ConfirmDialogContext';
 import { useMusic } from '../../context/MusicContext';
 import { useTaskCenter } from '../../context/TaskCenterContext';
-import { SeparationEngineMode } from '../../types/music';
+import { SeparationEngineMode, StemSeparationQuality } from '../../types/music';
 import { formatFileSize } from '../../utils/constants';
+
+const QUALITY_LABELS: Record<StemSeparationQuality, string> = {
+  balanced: '均衡标准 (快速高保真)',
+  'ultra-clean': '高纯净降噪 (深度去串音)',
+  'preserve-harmony': '保留和声与空间混响',
+};
 
 export const StemSeparationPanel: React.FC = () => {
   const {
@@ -51,9 +59,66 @@ export const StemSeparationPanel: React.FC = () => {
     cancelTask,
     setSelectedTaskId,
   } = useTaskCenter();
+  const {
+    stemServices,
+    activeStemServiceId,
+    providers,
+    openAiCenter,
+  } = useAi();
+  const { confirmDanger } = useConfirmDialog();
 
   const [targetTrackId, setTargetTrackId] = useState<string>('');
   const [userPinnedTarget, setUserPinnedTarget] = useState(false);
+  const [selectedServiceId, setSelectedServiceId] = useState<string>('');
+  const [selectedAiProviderId, setSelectedAiProviderId] = useState<string>(
+    BUILTIN_GEMINI_PROVIDER_ID
+  );
+  const [selectedQuality, setSelectedQuality] =
+    useState<StemSeparationQuality>('balanced');
+
+  useEffect(() => {
+    if (stemServices.length === 0) return;
+    if (
+      !selectedServiceId ||
+      !stemServices.some((s) => s.id === selectedServiceId)
+    ) {
+      const preferred =
+        stemServices.find((s) => s.id === activeStemServiceId && s.enabled) ||
+        stemServices.find((s) => s.isActive) ||
+        stemServices.find((s) => s.enabled) ||
+        stemServices[0];
+      if (preferred) {
+        setSelectedServiceId(preferred.id);
+      }
+    }
+  }, [stemServices, activeStemServiceId, selectedServiceId]);
+
+  const selectedService = useMemo(
+    () =>
+      stemServices.find((s) => s.id === selectedServiceId) ||
+      stemServices.find((s) => s.isActive) ||
+      null,
+    [stemServices, selectedServiceId]
+  );
+
+  useEffect(() => {
+    if (!selectedService) return;
+    setSelectedQuality(
+      selectedService.qualityPreset ||
+        (selectedService.kind === 'custom-ai-hybrid' ? 'ultra-clean' : 'balanced')
+    );
+    if (selectedService.aiProviderId) {
+      setSelectedAiProviderId(selectedService.aiProviderId);
+    } else {
+      const def = providers.find((p) => p.isDefault && p.enabled) || providers[0];
+      if (def) setSelectedAiProviderId(def.id);
+    }
+  }, [selectedService?.id, providers]);
+
+  const selectedAiProvider = useMemo(
+    () => providers.find((p) => p.id === selectedAiProviderId) || null,
+    [providers, selectedAiProviderId]
+  );
 
   useEffect(() => {
     if (!userPinnedTarget && currentTrack?.id) {
@@ -333,11 +398,23 @@ export const StemSeparationPanel: React.FC = () => {
                         : targetTrackStemMeta.engineUsed === 'local-wasm'
                         ? '本地 WebAssembly'
                         : '服务端 ONNX'
+                    }${
+                      targetTrackStemMeta.qualityPreset
+                        ? ` · ${QUALITY_LABELS[targetTrackStemMeta.qualityPreset] || targetTrackStemMeta.qualityPreset}`
+                        : ''
                     } · 人声 ${formatFileSize(
                       targetTrackStemMeta.vocalSizeBytes
                     )} + 伴奏 ${formatFileSize(targetTrackStemMeta.instrumentalSizeBytes)}`
                   : '该曲目尚未分离音轨（点击「开始分离」将加入独立后台队列）'}
               </p>
+              {targetTrackStemMeta?.aiAdvisorSummary && (
+                <p
+                  className="text-[11px] text-fuchsia-200/80 truncate"
+                  title={targetTrackStemMeta.aiAdvisorSummary}
+                >
+                  AI 声学协同策略：{targetTrackStemMeta.aiAdvisorSummary}
+                </p>
+              )}
             </div>
           </div>
 
@@ -366,14 +443,101 @@ export const StemSeparationPanel: React.FC = () => {
           </div>
         </div>
 
+        {/* Service, Custom AI Advisor & Separation Quality Selectors */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1 border-t border-white/8">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-white/55">
+              <span>分离服务引擎</span>
+              <button
+                type="button"
+                onClick={() => openAiCenter('providers')}
+                className="text-fuchsia-200/85 hover:text-white underline cursor-pointer"
+              >
+                配置分离服务
+              </button>
+            </div>
+            <select
+              value={selectedServiceId}
+              onChange={(e) => setSelectedServiceId(e.target.value)}
+              aria-label="选择音源分离服务"
+              className="w-full bg-white/8 border border-white/12 rounded-xl px-2.5 py-1.5 text-[11px] text-white outline-none cursor-pointer"
+            >
+              {stemServices.map((s) => (
+                <option key={s.id} value={s.id} className="bg-[#1b0816] text-white">
+                  {s.name}
+                  {!s.enabled ? ' (已停用)' : s.isActive ? ' · 默认' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {selectedService?.kind === 'custom-ai-hybrid' && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] text-white/55">
+                <span>自定义 AI 声学策略模型</span>
+                {selectedAiProvider &&
+                  !selectedAiProvider.isBuiltin &&
+                  !selectedAiProvider.hasKey && (
+                    <span className="text-amber-300">未设密钥，将自动回退预设</span>
+                  )}
+              </div>
+              <select
+                value={selectedAiProviderId}
+                onChange={(e) => setSelectedAiProviderId(e.target.value)}
+                aria-label="选择自定义AI声学策略模型"
+                className="w-full bg-white/8 border border-white/12 rounded-xl px-2.5 py-1.5 text-[11px] text-white outline-none cursor-pointer"
+              >
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id} className="bg-[#1b0816] text-white">
+                    {p.name} ({p.model})
+                    {!p.enabled ? ' [停用]' : !p.isBuiltin && !p.hasKey ? ' [缺密钥]' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {selectedService?.kind !== 'remote-demucs-http' && (
+            <div className="space-y-1">
+              <span className="text-[11px] text-white/55 block">分离策略 / 精细度</span>
+              <select
+                value={selectedQuality}
+                onChange={(e) =>
+                  setSelectedQuality(e.target.value as StemSeparationQuality)
+                }
+                aria-label="选择音源分离精细度策略"
+                className="w-full bg-white/8 border border-white/12 rounded-xl px-2.5 py-1.5 text-[11px] text-white outline-none cursor-pointer"
+              >
+                <option value="balanced" className="bg-[#1b0816] text-white">
+                  均衡标准 (快速高保真)
+                </option>
+                <option value="ultra-clean" className="bg-[#1b0816] text-white">
+                  高纯净降噪 (深度去串音 + 高重叠窗)
+                </option>
+                <option value="preserve-harmony" className="bg-[#1b0816] text-white">
+                  保留和声与空间混响
+                </option>
+              </select>
+            </div>
+          )}
+        </div>
+
         {/* Separation Action Buttons */}
         <div className="flex flex-wrap items-center gap-2">
           {!isTargetTaskActive ? (
             <button
               type="button"
-              disabled={!targetTrack}
+              disabled={!targetTrack || (selectedService ? !selectedService.enabled : false)}
               onClick={() =>
-                targetTrack && void enqueueStemSeparationTask(targetTrack)
+                targetTrack &&
+                void enqueueStemSeparationTask(targetTrack, {
+                  serviceId: selectedServiceId || undefined,
+                  aiProviderId:
+                    selectedService?.kind === 'custom-ai-hybrid'
+                      ? selectedAiProviderId
+                      : undefined,
+                  qualityPreset: selectedQuality,
+                })
               }
               className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
               style={{
@@ -426,9 +590,18 @@ export const StemSeparationPanel: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() =>
-                  activeTaskForTarget && void cancelTask(activeTaskForTarget.id)
-                }
+                onClick={async () => {
+                  if (!activeTaskForTarget) return;
+                  const ok = await confirmDanger({
+                    title: '停止 AI 音源分离任务',
+                    message: `确定要停止并取消「${activeTaskForTarget.sourceTrackTitle}」的人声与伴奏分离任务吗？`,
+                    detail: '如果只是暂时让出性能，建议使用「暂停」以便稍后继续。',
+                    confirmLabel: '确认停止任务',
+                    tone: 'warning',
+                  });
+                  if (!ok) return;
+                  await cancelTask(activeTaskForTarget.id);
+                }}
                 className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
               >
                 <Square className="w-3.5 h-3.5" fill="currentColor" />
@@ -440,7 +613,17 @@ export const StemSeparationPanel: React.FC = () => {
           {targetTrackStemMeta && targetTrack && !isTargetTaskActive && (
             <button
               type="button"
-              onClick={() => void removeTrackStems(targetTrack.id)}
+              onClick={async () => {
+                const ok = await confirmDanger({
+                  title: '清除已分离音轨缓存',
+                  message: `确定要删除「${targetTrack.title}」的 AI 分离人声与伴奏缓存吗？`,
+                  detail: '清除后可释放本地存储空间，再次使用人声/伴奏独立混音需要重新执行分离。',
+                  confirmLabel: '确认清除缓存',
+                  tone: 'danger',
+                });
+                if (!ok) return;
+                await removeTrackStems(targetTrack.id);
+              }}
               title="删除该曲目的分离音轨缓存"
               className="min-h-[40px] px-3 py-2 rounded-xl bg-white/6 hover:bg-white/12 border border-white/10 text-xs text-white/70 hover:text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >

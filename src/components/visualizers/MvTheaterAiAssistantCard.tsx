@@ -171,8 +171,16 @@ export const MvTheaterAiAssistantCard: React.FC<MvTheaterAiAssistantCardProps> =
   onOpenAiCenter,
 }) => {
   const [providers, setProviders] = useState<AiProviderConfig[]>([]);
-  const [builtinGeminiAvailable, setBuiltinGeminiAvailable] = useState(false);
-  const [builtinModels, setBuiltinModels] = useState<string[]>([]);
+  const [builtinModels, setBuiltinModels] = useState<string[]>([
+    '__builtin_auto_ensemble__',
+    'gemini-3.1-flash-lite::minimal',
+    'gemini-3.1-flash-lite::medium',
+    'gemini-3.1-flash-lite::high',
+    'gemini-4-hydrogen::low',
+    'gemini-4-hydrogen::medium',
+    'gemini-4-hydrogen::high',
+    'gemini-4-hydrogen::xhigh',
+  ]);
   const [selectedOptionId, setSelectedOptionId] = useState<string>('local:standard');
   const [showAllModels, setShowAllModels] = useState(true);
 
@@ -194,28 +202,14 @@ export const MvTheaterAiAssistantCard: React.FC<MvTheaterAiAssistantCardProps> =
       const res = await fetchProviders();
       const enabledReady = res.providers.filter((p) => p.enabled && p.hasKey);
       setProviders(enabledReady);
-      setBuiltinGeminiAvailable(Boolean(res.builtinGeminiAvailable));
-      setBuiltinModels(
-        res.builtinGeminiAvailable
-          ? res.builtinGeminiModels && res.builtinGeminiModels.length > 0
-            ? res.builtinGeminiModels
-            : [
-                '__builtin_auto_ensemble__',
-                'gemini-3.1-flash-lite::minimal',
-                'gemini-3.1-flash-lite::medium',
-                'gemini-3.1-flash-lite::high',
-                'gemini-4-hydrogen::low',
-                'gemini-4-hydrogen::medium',
-                'gemini-4-hydrogen::high',
-                'gemini-4-hydrogen::xhigh',
-              ]
-          : []
-      );
+      if (res.builtinGeminiModels && res.builtinGeminiModels.length > 0) {
+        setBuiltinModels(res.builtinGeminiModels);
+      }
       if (preferredOptionId) {
         setSelectedOptionId(preferredOptionId);
       }
     } catch {
-      // Local engines stay 100% available even if /api/ai/providers is offline
+      // Local & built-in fallback lists stay available even if /api/ai/providers is offline
     }
   };
 
@@ -256,25 +250,23 @@ export const MvTheaterAiAssistantCard: React.FC<MvTheaterAiAssistantCardProps> =
     );
 
     // 2. Built-in Low-Barrier Multimodal Gemini Models (No user API key required)
-    if (builtinGeminiAvailable) {
-      builtinModels.forEach((mId) => {
-        const meta = BUILTIN_MODEL_META[mId] || {
-          title: `${mId} (系统内置引擎)`,
-          badge: '系统内置 · 多模态视觉',
-          subtitle: '系统内置服务端通道：本地全曲声纹对比 + 视频画面关键帧校验。',
-        };
-        list.push({
-          optionId: `builtin:${mId}`,
-          group: 'builtin',
-          title: meta.title,
-          subtitle: meta.subtitle,
-          badge: meta.badge,
-          providerId: '__builtin_gemini__',
-          model: mId,
-          localPreset: 'standard',
-        });
+    builtinModels.forEach((mId) => {
+      const meta = BUILTIN_MODEL_META[mId] || {
+        title: `${mId} (系统内置引擎)`,
+        badge: '系统内置 · 多模态视觉',
+        subtitle: '系统内置服务端通道：本地全曲声纹对比 + 视频画面关键帧校验。',
+      };
+      list.push({
+        optionId: `builtin:${mId}`,
+        group: 'builtin',
+        title: meta.title,
+        subtitle: meta.subtitle,
+        badge: meta.badge,
+        providerId: '__builtin_gemini__',
+        model: mId,
+        localPreset: 'standard',
       });
-    }
+    });
 
     // 3. All User-Configured Enabled Providers & Their Models
     providers.forEach((p) => {
@@ -308,7 +300,7 @@ export const MvTheaterAiAssistantCard: React.FC<MvTheaterAiAssistantCardProps> =
     });
 
     return list;
-  }, [providers, builtinGeminiAvailable, builtinModels]);
+  }, [providers, builtinModels]);
 
   const activeOption =
     allModelOptions.find((o) => o.optionId === selectedOptionId) ||

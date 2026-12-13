@@ -62,6 +62,7 @@ import {
   TrackMetadata,
   TrackMvMeta,
   TrackMvRecord,
+  TrackMvTimelineConfig,
   TrackStemsMeta,
 } from '../types/music';
 import {
@@ -153,7 +154,7 @@ interface MusicContextValue {
   isBrowserFullscreen: boolean;
   toggleFullscreen: () => Promise<void>;
   exitFullscreen: () => Promise<void>;
-  enterBrowserFullscreen: () => Promise<void>;
+  enterBrowserFullscreen: (suppressToast?: boolean) => Promise<boolean>;
   exitBrowserFullscreen: () => Promise<void>;
   toggleBrowserFullscreen: () => Promise<void>;
   audioSettings: AudioDspSettings;
@@ -182,6 +183,17 @@ interface MusicContextValue {
 
   // Library & Metadata
   importLocalFiles: (files: FileList | File[]) => Promise<void>;
+  importRemoteMp3File: (opts: {
+    file: File;
+    title: string;
+    artist: string;
+    album?: string;
+    coverUrl?: string;
+    lyricsRaw?: string;
+    autoPlay?: boolean;
+  }) => Promise<TrackMetadata | null>;
+  webSearchSeedQuery: string;
+  openWebSongSearch: (query?: string) => void;
   toggleFavorite: (id: string) => Promise<void>;
   deleteTrack: (id: string) => Promise<void>;
   updateTrackInfo: (
@@ -189,6 +201,7 @@ interface MusicContextValue {
     patch: { title: string; artist: string; composer?: string; album?: string }
   ) => Promise<void>;
   updateTrackCover: (id: string, imageFile: File) => Promise<void>;
+  updateTrackCoverFromDataUrl: (id: string, imageDataUrl: string) => Promise<void>;
   updateTrackLyrics: (id: string, lyricsRaw: string) => Promise<void>;
   translateTrackLyrics: (
     id: string,
@@ -262,6 +275,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
   const [activePage, setActivePage] = useState<NavPage>('player');
+  const [webSearchSeedQuery, setWebSearchSeedQuery] = useState<string>('');
   const [tracks, setTracks] = useState<TrackMetadata[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [queueIds, setQueueIds] = useState<string[]>([]);
@@ -336,9 +350,54 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const shufflePlayedIdsRef = useRef<Set<string>>(new Set());
   const shuffleHistoryRef = useRef<string[]>([]);
 
-  const syncShufflePlayedState = useCallback(() => {
-    setShufflePlayedIds(Array.from(shufflePlayedIdsRef.current));
+  const SHUFFLE_STORAGE_KEY = 'lumina_shuffle_history_v1';
+
+  const persistShuffleState = useCallback(
+    (playedIds: Iterable<string>, historyIds: string[]) => {
+      try {
+        window.localStorage.setItem(
+          SHUFFLE_STORAGE_KEY,
+          JSON.stringify({
+            playedIds: Array.from(playedIds),
+            historyIds: historyIds.slice(-300),
+            updatedAt: Date.now(),
+          })
+        );
+      } catch {
+        // Ignore storage quota or privacy mode errors
+      }
+    },
+    []
+  );
+
+  const loadPersistedShuffleState = useCallback((): {
+    playedIds: string[];
+    historyIds: string[];
+  } => {
+    try {
+      const raw = window.localStorage.getItem(SHUFFLE_STORAGE_KEY);
+      if (!raw) return { playedIds: [], historyIds: [] };
+      const parsed = JSON.parse(raw) as {
+        playedIds?: unknown;
+        historyIds?: unknown;
+      };
+      const playedIds = Array.isArray(parsed.playedIds)
+        ? parsed.playedIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const historyIds = Array.isArray(parsed.historyIds)
+        ? parsed.historyIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      return { playedIds, historyIds };
+    } catch {
+      return { playedIds: [], historyIds: [] };
+    }
   }, []);
+
+  const syncShufflePlayedState = useCallback(() => {
+    const arr = Array.from(shufflePlayedIdsRef.current);
+    setShufflePlayedIds(arr);
+    persistShuffleState(arr, shuffleHistoryRef.current);
+  }, [persistShuffleState]);
 
   mvPhaseRef.current = mvPhase;
   activeMidBreakRef.current = activeMidBreak;
@@ -394,14 +453,35 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const mvPrefsRef = useRef({
     mvBackgroundEnabled: personalization.mvBackgroundEnabled !== false,
     mvStandaloneOnly: Boolean(personalization.mvStandaloneOnly),
+    mvSkipIntro: Boolean(personalization.mvSkipIntro),
+    mvSkipMidBreak: Boolean(personalization.mvSkipMidBreak),
+    mvSkipOutro: Boolean(personalization.mvSkipOutro),
     volume,
     muted,
   });
   mvPrefsRef.current = {
     mvBackgroundEnabled: personalization.mvBackgroundEnabled !== false,
     mvStandaloneOnly: Boolean(personalization.mvStandaloneOnly),
+    mvSkipIntro: Boolean(personalization.mvSkipIntro),
+    mvSkipMidBreak: Boolean(personalization.mvSkipMidBreak),
+    mvSkipOutro: Boolean(personalization.mvSkipOutro),
     volume,
     muted,
+  };
+
+  const getEffectiveMvTimeline = (
+    timeline: TrackMvTimelineConfig,
+    prefs: { mvSkipIntro: boolean; mvSkipMidBreak: boolean; mvSkipOutro: boolean }
+  ): TrackMvTimelineConfig => {
+    if (!prefs.mvSkipIntro && !prefs.mvSkipMidBreak && !prefs.mvSkipOutro) {
+      return timeline;
+    }
+    return {
+      ...timeline,
+      introEnabled: prefs.mvSkipIntro ? false : timeline.introEnabled,
+      midBreaks: prefs.mvSkipMidBreak ? [] : timeline.midBreaks,
+      outroEnabled: prefs.mvSkipOutro ? false : timeline.outroEnabled,
+    };
   };
 
   const refreshAllMvCounts = useCallback(async () => {
@@ -416,14 +496,24 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const syncTrackMvsForTrack = useCallback(
     async (trackId: string | null): Promise<TrackMvRecord | null> => {
       const seq = ++mvSyncSeqRef.current;
+      const prevObjUrl = mvObjectUrlRef.current;
+      const scheduleRevoke = (url: string | null) => {
+        if (!url) return;
+        window.setTimeout(() => {
+          try {
+            URL.revokeObjectURL(url);
+          } catch {
+            // ignore
+          }
+        }, 450);
+      };
+
       if (!trackId) {
-        if (mvObjectUrlRef.current) {
-          URL.revokeObjectURL(mvObjectUrlRef.current);
-          mvObjectUrlRef.current = null;
-        }
+        mvObjectUrlRef.current = null;
         setTrackMvs([]);
         setActiveMv(null);
         setActiveMvVideoUrl(null);
+        scheduleRevoke(prevObjUrl);
         return null;
       }
 
@@ -440,21 +530,29 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         [trackId]: metas.length,
       }));
 
-      setActiveMv(chosen);
-
-      if (mvObjectUrlRef.current) {
-        URL.revokeObjectURL(mvObjectUrlRef.current);
-        mvObjectUrlRef.current = null;
+      // If the exact same MV is already active with a live blob/URL, keep it to avoid video reload flash
+      if (chosen && activeMvRef.current?.id === chosen.id && mvObjectUrlRef.current) {
+        setActiveMv(chosen);
+        return chosen;
       }
+
+      setActiveMv(chosen);
 
       if (chosen?.videoBlob) {
         const objUrl = URL.createObjectURL(chosen.videoBlob);
         mvObjectUrlRef.current = objUrl;
         setActiveMvVideoUrl(objUrl);
+        if (prevObjUrl && prevObjUrl !== objUrl) {
+          scheduleRevoke(prevObjUrl);
+        }
       } else if (chosen?.externalUrl) {
+        mvObjectUrlRef.current = null;
         setActiveMvVideoUrl(chosen.externalUrl);
+        scheduleRevoke(prevObjUrl);
       } else {
+        mvObjectUrlRef.current = null;
         setActiveMvVideoUrl(null);
+        scheduleRevoke(prevObjUrl);
       }
 
       return chosen;
@@ -462,8 +560,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     []
   );
 
-  // Sync MV list & blob URL whenever currentTrackId changes
+  // Sync MV list & blob URL whenever currentTrackId changes (skip duplicate if playTrackById just initiated it)
+  const mvSyncedForTrackRef = useRef<string | null>(null);
   useEffect(() => {
+    if (mvSyncedForTrackRef.current === currentTrackId) return;
+    mvSyncedForTrackRef.current = currentTrackId;
     syncTrackMvsForTrack(currentTrackId).catch(() => {});
   }, [currentTrackId, syncTrackMvsForTrack]);
 
@@ -575,26 +676,37 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       completedBreakIdsRef.current.clear();
       introDoneForPlayRef.current = false;
       setActiveMidBreak(null);
+      setCurrentTime(0);
 
+      mvSyncedForTrackRef.current = id;
       const chosenMv = await syncTrackMvsForTrack(id);
       const shouldStartIntro = Boolean(
         mvPrefsRef.current.mvBackgroundEnabled &&
+          !mvPrefsRef.current.mvSkipIntro &&
           chosenMv?.timeline.introEnabled &&
           (chosenMv.timeline.introEndSec || 0) > 0.5
       );
 
       if (shouldStartIntro) {
+        // Enter intro phase BEFORE async audio blob read so mvTargetTime stays locked at 0
+        // and never briefly maps to introEndSec (the post-intro music start frame).
         audioEngine.resumeContext().catch(() => {});
         audioEngine.pause();
         audioEngine.setTheaterMixGains(0, 1, 0.005);
+        allowIntroTailCrossfadeRef.current = true;
+        mvPhaseRef.current = 'intro';
+        mvPhaseTimeRef.current = 0;
+        setMvPhase('intro');
+        setMvPhaseTime(0);
+
         if (loadedTrackIdRef.current !== id || !audioEngine.element.src) {
           await loadBlobIntoEngine(target, false, { suppressAutoplay: true });
         } else {
           audioEngine.seek(0);
           setCurrentTime(0);
         }
-        allowIntroTailCrossfadeRef.current = true;
         audioEngine.primeForDelayedPlayback().catch(() => {});
+        mvPhaseRef.current = 'intro';
         mvPhaseTimeRef.current = 0;
         setMvPhase('intro');
         setMvPhaseTime(0);
@@ -605,6 +717,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       allowIntroTailCrossfadeRef.current = false;
       normalEnteredAtPerfRef.current = performance.now();
       audioEngine.setTheaterMixGains(1, 0, 0.008);
+      mvPhaseRef.current = 'normal';
       setMvPhase('normal');
       mvPhaseTimeRef.current = 0;
       setMvPhaseTime(0);
@@ -746,18 +859,20 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         const candidate = nextHist[nextHist.length - 1];
         if (candidate && candidate !== curId && listSet.has(candidate)) {
           shuffleHistoryRef.current = nextHist;
+          persistShuffleState(shufflePlayedIdsRef.current, nextHist);
           await playTrackById(candidate, undefined, { fromShuffleCycle: true });
           return;
         }
         nextHist.pop();
       }
       shuffleHistoryRef.current = nextHist;
+      persistShuffleState(shufflePlayedIdsRef.current, nextHist);
     }
 
     const curIdx = curId ? list.indexOf(curId) : 0;
     const prevIdx = (curIdx - 1 + list.length) % list.length;
     await playTrackById(list[prevIdx]);
-  }, [playTrackById]);
+  }, [playTrackById, persistShuffleState]);
 
   const togglePlayPause = useCallback(async () => {
     pendingAutoplayUnlockRef.current = false;
@@ -794,17 +909,23 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       (el.currentTime || 0) < 0.25 &&
       !introDoneForPlayRef.current &&
       mvPrefsRef.current.mvBackgroundEnabled &&
+      !mvPrefsRef.current.mvSkipIntro &&
       activeMvRef.current?.timeline.introEnabled &&
       (activeMvRef.current.timeline.introEndSec || 0) > 0.5
     ) {
       audioEngine.resumeContext().catch(() => {});
       audioEngine.setTheaterMixGains(0, 1, 0.005);
+      allowIntroTailCrossfadeRef.current = true;
+      mvPhaseRef.current = 'intro';
+      mvPhaseTimeRef.current = 0;
+      setMvPhase('intro');
+      setMvPhaseTime(0);
       if (loadedTrackIdRef.current !== currentTrack.id || !el.src) {
         audioEngine.unlockInUserGesture();
         await loadBlobIntoEngine(currentTrack, false, { suppressAutoplay: true });
       }
-      allowIntroTailCrossfadeRef.current = true;
       audioEngine.primeForDelayedPlayback().catch(() => {});
+      mvPhaseRef.current = 'intro';
       mvPhaseTimeRef.current = 0;
       setMvPhase('intro');
       setMvPhaseTime(0);
@@ -911,9 +1032,28 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
 
       if (preferred) {
         if (loadedPrefs.shuffle) {
-          shufflePlayedIdsRef.current = new Set([preferred.id]);
-          shuffleHistoryRef.current = [preferred.id];
-          setShufflePlayedIds([preferred.id]);
+          const validIds = new Set(existingTracks.map((t) => t.id));
+          const persisted = loadPersistedShuffleState();
+          const restoredPlayed = new Set(
+            persisted.playedIds.filter((id) => validIds.has(id))
+          );
+          const restoredHistory = persisted.historyIds.filter((id) =>
+            validIds.has(id)
+          );
+          restoredPlayed.add(preferred.id);
+          if (restoredHistory[restoredHistory.length - 1] !== preferred.id) {
+            restoredHistory.push(preferred.id);
+          }
+          shufflePlayedIdsRef.current = restoredPlayed;
+          shuffleHistoryRef.current = restoredHistory.slice(-300);
+          const arr = Array.from(restoredPlayed);
+          setShufflePlayedIds(arr);
+          persistShuffleState(arr, shuffleHistoryRef.current);
+          if (restoredPlayed.size > 1 && existingTracks.length > 1) {
+            showToast(
+              `已恢复随机播放进度（已听 ${restoredPlayed.size}/${existingTracks.length} 首）`
+            );
+          }
         }
         await loadBlobIntoEngine(preferred, false);
       }
@@ -922,7 +1062,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => {
       cancelled = true;
     };
-  }, [loadBlobIntoEngine]);
+  }, [loadBlobIntoEngine, loadPersistedShuffleState, persistShuffleState, showToast]);
 
   // Bind HTMLAudioElement listeners (respecting MV theater phase)
   useEffect(() => {
@@ -951,6 +1091,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       const mv = activeMvRef.current;
       if (
         mvPrefsRef.current.mvBackgroundEnabled &&
+        !mvPrefsRef.current.mvSkipOutro &&
         mv &&
         mv.timeline.outroEnabled
       ) {
@@ -1035,7 +1176,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           return;
         }
 
-        audioEngine.seek(resumeSec);
+        const currentElTime = audioEngine.element.currentTime || 0;
+        if (Math.abs(currentElTime - resumeSec) > 0.12) {
+          audioEngine.seek(resumeSec);
+        }
         setCurrentTime(resumeSec);
         await audioEngine.play();
 
@@ -1106,16 +1250,28 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       let phaseTransitioned = false;
 
       if (phase === 'intro' && mv) {
-        const nextMvT = mvPhaseTimeRef.current + dt;
-        mvPhaseTimeRef.current = nextMvT;
-        const endSec = mv.timeline.introEndSec || 0;
         const videoEl = document.querySelector(
           'video[data-lumina-mv-stage="true"]'
         ) as HTMLVideoElement | null;
-        const actualVideoT =
-          videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : nextMvT;
+        const isCurrentMvEl =
+          videoEl !== null && videoEl.dataset.luminaMvId === mv.id;
+        const rawVideoT =
+          isCurrentMvEl &&
+          !videoEl.paused &&
+          !videoEl.seeking &&
+          videoEl.readyState >= 2 &&
+          Number.isFinite(videoEl.currentTime)
+            ? videoEl.currentTime
+            : NaN;
+        const fallbackMvT = mvPhaseTimeRef.current + dt;
+        const nextMvT =
+          Number.isFinite(rawVideoT) && Math.abs(rawVideoT - mvPhaseTimeRef.current) < 1.5
+            ? rawVideoT
+            : fallbackMvT;
+        mvPhaseTimeRef.current = nextMvT;
+        const endSec = mv.timeline.introEndSec || 0;
 
-        if (nextMvT >= endSec || (videoEl && actualVideoT >= endSec - 0.05)) {
+        if (nextMvT >= endSec - 0.04) {
           introDoneForPlayRef.current = true;
           allowIntroTailCrossfadeRef.current = true;
           mvPhaseRef.current = 'normal';
@@ -1124,15 +1280,33 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           setMvPhaseTime(endSec);
           void resumeSongAudioAfterTheaterPhase(0);
           phaseTransitioned = true;
-        } else if (now - lastUiSync >= 66) {
+        } else if (now - lastUiSync >= 100) {
           lastUiSync = now;
-          setMvPhaseTime(Math.max(nextMvT, actualVideoT));
+          setMvPhaseTime(nextMvT);
         }
       } else if (phase === 'mid-break' && mv && activeMidBreakRef.current) {
         const brk = activeMidBreakRef.current;
-        const nextMvT = mvPhaseTimeRef.current + dt;
+        const videoEl = document.querySelector(
+          'video[data-lumina-mv-stage="true"]'
+        ) as HTMLVideoElement | null;
+        const isCurrentMvEl =
+          videoEl !== null && videoEl.dataset.luminaMvId === mv.id;
+        const rawVideoT =
+          isCurrentMvEl &&
+          !videoEl.paused &&
+          videoEl.readyState >= 2 &&
+          Number.isFinite(videoEl.currentTime)
+            ? videoEl.currentTime
+            : NaN;
+        const fallbackMvT = mvPhaseTimeRef.current + dt;
+        const nextMvT =
+          Number.isFinite(rawVideoT) &&
+          rawVideoT >= brk.mvStartSec - 0.4 &&
+          rawVideoT <= brk.mvEndSec + 0.5
+            ? rawVideoT
+            : fallbackMvT;
         mvPhaseTimeRef.current = nextMvT;
-        if (nextMvT >= brk.mvEndSec) {
+        if (nextMvT >= brk.mvEndSec - 0.02) {
           completedBreakIdsRef.current.add(brk.id);
           mvPhaseRef.current = 'normal';
           activeMidBreakRef.current = null;
@@ -1140,14 +1314,30 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           setMvPhase('normal');
           setActiveMidBreak(null);
           setMvPhaseTime(brk.mvEndSec);
-          void resumeSongAudioAfterTheaterPhase(brk.audioTriggerSec + 0.02);
+          void resumeSongAudioAfterTheaterPhase(brk.audioTriggerSec + 0.01);
           phaseTransitioned = true;
-        } else if (now - lastUiSync >= 66) {
+        } else if (now - lastUiSync >= 100) {
           lastUiSync = now;
           setMvPhaseTime(nextMvT);
         }
       } else if (phase === 'outro' && mv) {
-        const nextMvT = mvPhaseTimeRef.current + dt;
+        const videoEl = document.querySelector(
+          'video[data-lumina-mv-stage="true"]'
+        ) as HTMLVideoElement | null;
+        const isCurrentMvEl =
+          videoEl !== null && videoEl.dataset.luminaMvId === mv.id;
+        const rawVideoT =
+          isCurrentMvEl &&
+          !videoEl.paused &&
+          videoEl.readyState >= 2 &&
+          Number.isFinite(videoEl.currentTime)
+            ? videoEl.currentTime
+            : NaN;
+        const fallbackMvT = mvPhaseTimeRef.current + dt;
+        const nextMvT =
+          Number.isFinite(rawVideoT) && Math.abs(rawVideoT - mvPhaseTimeRef.current) < 1.5
+            ? rawVideoT
+            : fallbackMvT;
         mvPhaseTimeRef.current = nextMvT;
         const endSec = mv.timeline.outroEndSec || mv.durationSec || 0;
         if (endSec > 0 && nextMvT >= endSec) {
@@ -1156,7 +1346,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           playNext(false);
           return;
         }
-        if (now - lastUiSync >= 66) {
+        if (now - lastUiSync >= 100) {
           lastUiSync = now;
           setMvPhaseTime(nextMvT);
         }
@@ -1167,14 +1357,18 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           !audioEngine.isPriming &&
           !audioEngine.element.ended &&
           !theaterTransitionInFlightRef.current &&
-          now - normalEnteredAtPerfRef.current > 350 &&
-          now - lastWatchdogPlayAtRef.current > 1200
+          now - normalEnteredAtPerfRef.current > 800 &&
+          now - lastWatchdogPlayAtRef.current > 1500
         ) {
           lastWatchdogPlayAtRef.current = now;
           void resumeSongAudioAfterTheaterPhase(audioEngine.element.currentTime || 0);
         }
 
-        if (mv && mvPrefsRef.current.mvBackgroundEnabled) {
+        if (
+          mv &&
+          mvPrefsRef.current.mvBackgroundEnabled &&
+          !mvPrefsRef.current.mvSkipMidBreak
+        ) {
           const audioT = audioEngine.element.currentTime || 0;
           const brk = findTriggeredMidBreak(
             audioT,
@@ -1182,15 +1376,28 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
             completedBreakIdsRef.current
           );
           if (brk) {
+            audioEngine.setTheaterMixGains(0, 1, 0.012);
             audioEngine.pause();
-            audioEngine.seek(brk.audioTriggerSec);
+            if (Math.abs((audioEngine.element.currentTime || 0) - brk.audioTriggerSec) > 0.12) {
+              audioEngine.seek(brk.audioTriggerSec);
+            }
+            const videoEl = document.querySelector(
+              'video[data-lumina-mv-stage="true"]'
+            ) as HTMLVideoElement | null;
+            const actualVideoT =
+              videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : NaN;
+            const entryMvT =
+              Number.isFinite(actualVideoT) &&
+              Math.abs(actualVideoT - brk.mvStartSec) < 0.35
+                ? actualVideoT
+                : brk.mvStartSec;
             setCurrentTime(brk.audioTriggerSec);
             mvPhaseRef.current = 'mid-break';
             activeMidBreakRef.current = brk;
-            mvPhaseTimeRef.current = brk.mvStartSec;
+            mvPhaseTimeRef.current = entryMvT;
             setMvPhase('mid-break');
             setActiveMidBreak(brk);
-            setMvPhaseTime(brk.mvStartSec);
+            setMvPhaseTime(entryMvT);
             setIsPlaying(true);
             phaseTransitioned = true;
           }
@@ -1217,7 +1424,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         const vis = computeTheaterVisualState({
           phase: mvPhaseRef.current,
           mvPhaseTime: mvPhaseTimeRef.current,
-          timeline: mv.timeline,
+          timeline: getEffectiveMvTimeline(mv.timeline, mvPrefsRef.current),
           activeMidBreak: activeMidBreakRef.current,
           audioTime: effectiveAudioTForMix,
           audioDuration: elDur,
@@ -1228,17 +1435,17 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         });
         audioEngine.setTheaterMixGains(vis.songAudioGain, vis.mvAudioGain, 0.015);
 
-        // During crossfade overlaps in normal phase, update React currentTime smoothly (~16fps)
-        // instead of waiting 250ms for HTMLAudioElement timeupdate
+        // During crossfade overlaps in normal phase, throttle React currentTime updates (~10fps)
+        // to avoid re-render storms while Web Audio GainNodes ramp smoothly at audio rate
         const inCrossfade =
           mvPhaseRef.current === 'normal' &&
           vis.mvAudioGain > 0.002 &&
           vis.songAudioGain < 0.998;
-        if (inCrossfade && now - lastCrossfadeUiSync >= 60) {
+        if (inCrossfade && now - lastCrossfadeUiSync >= 100) {
           lastCrossfadeUiSync = now;
           setCurrentTime(liveAudioT);
         }
-        if (phaseTransitioned || (inCrossfade && now - lastLiveSnapAtRef.current >= 60)) {
+        if (phaseTransitioned || (inCrossfade && now - lastLiveSnapAtRef.current >= 100)) {
           lastLiveSnapAtRef.current = now;
           publishMvSyncSnapshotRef.current?.();
         }
@@ -1480,14 +1687,17 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const removeFromQueue = useCallback(
     (id: string) => {
       setQueueIds((prev) => prev.filter((item) => item !== id));
-      if (shufflePlayedIdsRef.current.delete(id)) {
-        syncShufflePlayedState();
-      }
       shuffleHistoryRef.current = shuffleHistoryRef.current.filter(
         (item) => item !== id
       );
+      const removed = shufflePlayedIdsRef.current.delete(id);
+      if (removed) {
+        syncShufflePlayedState();
+      } else {
+        persistShuffleState(shufflePlayedIdsRef.current, shuffleHistoryRef.current);
+      }
     },
-    [syncShufflePlayedState]
+    [syncShufflePlayedState, persistShuffleState]
   );
 
   const clearQueue = useCallback(() => {
@@ -1585,6 +1795,89 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     [currentTrackId, loadBlobIntoEngine, showToast, personalization.importMode]
   );
 
+  const openWebSongSearch = useCallback((query?: string) => {
+    if (typeof query === 'string') {
+      setWebSearchSeedQuery(query);
+    }
+    setActivePage('search');
+  }, []);
+
+  const importRemoteMp3File = useCallback(
+    async (opts: {
+      file: File;
+      title: string;
+      artist: string;
+      album?: string;
+      coverUrl?: string;
+      lyricsRaw?: string;
+      autoPlay?: boolean;
+    }): Promise<TrackMetadata | null> => {
+      try {
+        await requestPersistentStorage();
+        const parsed = await parseAudioFileToTrack(opts.file, 'full');
+        if (opts.title?.trim()) parsed.title = opts.title.trim();
+        if (opts.artist?.trim()) parsed.artist = opts.artist.trim();
+        if (opts.album?.trim()) parsed.album = opts.album.trim();
+
+        if (opts.lyricsRaw && opts.lyricsRaw.trim() && !parsed.lyricsRaw?.trim()) {
+          parsed.lyricsRaw = opts.lyricsRaw.trim();
+        }
+
+        if (opts.coverUrl && opts.coverUrl.startsWith('http')) {
+          try {
+            const covRes = await fetch(
+              `/api/artist-avatar?mode=download&url=${encodeURIComponent(opts.coverUrl)}`
+            );
+            if (covRes.ok) {
+              const covJson = (await covRes.json()) as {
+                ok?: boolean;
+                downloadedDataUrl?: string;
+              };
+              if (covJson.ok && covJson.downloadedDataUrl) {
+                parsed.coverDataUrl = covJson.downloadedDataUrl;
+                parsed.palette = await extractPaletteFromImage(covJson.downloadedDataUrl);
+              }
+            }
+          } catch {
+            // Keep existing or procedural cover
+          }
+        }
+
+        const existingTracks = await getAllTracks();
+        const normTitle = parsed.title.trim().toLowerCase();
+        const normArtist = parsed.artist.trim().toLowerCase();
+        const existing = existingTracks.find(
+          (t) =>
+            t.title.trim().toLowerCase() === normTitle &&
+            t.artist.trim().toLowerCase() === normArtist
+        );
+
+        if (existing) {
+          parsed.id = existing.id;
+          parsed.favorite = existing.favorite;
+          parsed.lyricsRaw = parsed.lyricsRaw || existing.lyricsRaw;
+          parsed.lyricsOffsetMs = existing.lyricsOffsetMs || parsed.lyricsOffsetMs;
+          parsed.addedAt = existing.addedAt;
+        }
+
+        await saveTrackWithBlob(parsed, opts.file);
+        const refreshed = await getAllTracks();
+        setTracks(refreshed);
+        setQueueIds((prev) => Array.from(new Set([...prev, parsed.id])));
+
+        if (opts.autoPlay) {
+          await loadBlobIntoEngine(parsed, true);
+          setActivePage('player');
+        }
+        return parsed;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '导入歌曲至音乐库失败');
+        return null;
+      }
+    },
+    [loadBlobIntoEngine, showToast]
+  );
+
   const toggleFavorite = useCallback(async (id: string) => {
     setTracks((prev) => {
       const target = prev.find((t) => t.id === id);
@@ -1607,12 +1900,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         return copy;
       });
       setQueueIds((prev) => prev.filter((qId) => qId !== id));
-      if (shufflePlayedIdsRef.current.delete(id)) {
-        syncShufflePlayedState();
-      }
       shuffleHistoryRef.current = shuffleHistoryRef.current.filter(
         (hId) => hId !== id
       );
+      if (shufflePlayedIdsRef.current.delete(id)) {
+        syncShufflePlayedState();
+      } else {
+        persistShuffleState(shufflePlayedIdsRef.current, shuffleHistoryRef.current);
+      }
       setPlaylists((prev) =>
         prev.map((pl) => {
           if (!pl.trackIds.includes(id)) return pl;
@@ -1631,6 +1926,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         audioEngine.clearStems();
         setIsPlaying(false);
         setCurrentTrackId(null);
+        if (mvObjectUrlRef.current) {
+          URL.revokeObjectURL(mvObjectUrlRef.current);
+          mvObjectUrlRef.current = null;
+        }
+        setActiveMv(null);
+        setActiveMvVideoUrl(null);
         setMvPhase('normal');
         setActiveMidBreak(null);
         loadedTrackIdRef.current = null;
@@ -1679,6 +1980,27 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast('专辑封面已更新并同步配色');
     },
     [tracks, showToast]
+  );
+
+  const updateTrackCoverFromDataUrl = useCallback(
+    async (id: string, imageDataUrl: string) => {
+      const target = stateRef.current.tracks.find((t) => t.id === id);
+      if (!target || !imageDataUrl) return;
+      let finalDataUrl = imageDataUrl;
+      try {
+        const res = await fetch(imageDataUrl);
+        const blob = await res.blob();
+        finalDataUrl = await resizeCoverToDataUrl(blob);
+      } catch {
+        // Fallback directly to verified data URL if canvas resize fails
+      }
+      const palette = await extractPaletteFromImage(finalDataUrl);
+      const updated = { ...target, coverDataUrl: finalDataUrl, palette };
+      await updateTrackMetadata(updated);
+      setTracks((prev) => prev.map((t) => (t.id === id ? updated : t)));
+      showToast(`已更换「${target.title}」的专辑封面并同步主题配色`);
+    },
+    [showToast]
   );
 
   const updateTrackLyrics = useCallback(
@@ -1772,6 +2094,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     setCurrentTrackId(null);
     loadedTrackIdRef.current = null;
     await clearAllMusicData();
+    if (mvObjectUrlRef.current) {
+      URL.revokeObjectURL(mvObjectUrlRef.current);
+      mvObjectUrlRef.current = null;
+    }
     setTracks([]);
     setPlaylists([]);
     setStemMetas({});
@@ -1984,7 +2310,21 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const updatePersonalization = useCallback(
     (patch: Partial<PersonalizationSettings>) => {
       setPersonalization((prev) => {
-        const next = { ...prev, ...patch };
+        const next: PersonalizationSettings = {
+          ...prev,
+          ...patch,
+          liquidTypography: patch.liquidTypography
+            ? {
+                ...(prev.liquidTypography || DEFAULT_PERSONALIZATION.liquidTypography!),
+                ...patch.liquidTypography,
+                targets: {
+                  ...(prev.liquidTypography?.targets ||
+                    DEFAULT_PERSONALIZATION.liquidTypography!.targets),
+                  ...(patch.liquidTypography.targets || {}),
+                },
+              }
+            : prev.liquidTypography || DEFAULT_PERSONALIZATION.liquidTypography,
+        };
         savePersonalization(next).catch(() => {});
         return next;
       });
@@ -2159,12 +2499,17 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isFullscreen) {
-        setIsFullscreen(false);
+      if (e.key === 'Escape') {
+        setIsFullscreen((prev) => (prev ? false : prev));
       }
     };
 
-    syncNativeState();
+    // Initial check only syncs browser fullscreen indicator without wiping fallback state
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    setIsBrowserFullscreen(
+      Boolean(document.fullscreenElement || doc.webkitFullscreenElement)
+    );
+
     document.addEventListener('fullscreenchange', syncNativeState);
     document.addEventListener('webkitfullscreenchange', syncNativeState);
     window.addEventListener('keydown', onKeyDown);
@@ -2173,36 +2518,49 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       document.removeEventListener('webkitfullscreenchange', syncNativeState);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isFullscreen]);
+  }, []);
 
-  const enterBrowserFullscreen = useCallback(async () => {
-    explicitBrowserFsRef.current = true;
-    const doc = document as Document & { webkitFullscreenElement?: Element | null };
-    if (document.fullscreenElement || doc.webkitFullscreenElement) {
-      setIsBrowserFullscreen(true);
-      showToast('已处于浏览器全屏（顶部标签已隐藏，仍可进入全屏展示）');
-      return;
-    }
-    try {
-      const el = document.documentElement as HTMLElement & {
-        webkitRequestFullscreen?: () => Promise<void> | void;
-      };
-      if (el.requestFullscreen) {
-        await el.requestFullscreen();
-      } else if (el.webkitRequestFullscreen) {
-        await el.webkitRequestFullscreen();
-      } else {
-        explicitBrowserFsRef.current = false;
-        showToast('当前浏览器不支持网页主动全屏，请使用浏览器菜单或 F11 全屏');
-        return;
+  const enterBrowserFullscreen = useCallback(
+    async (suppressToast = false): Promise<boolean> => {
+      explicitBrowserFsRef.current = true;
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      if (document.fullscreenElement || doc.webkitFullscreenElement) {
+        setIsBrowserFullscreen(true);
+        if (!suppressToast) {
+          showToast('已处于浏览器全屏（顶部标签已隐藏，仍可进入全屏展示）');
+        }
+        return true;
       }
-      setIsBrowserFullscreen(true);
-      showToast('已隐藏顶部标签进入浏览器全屏（左下角可随时退出）');
-    } catch {
-      explicitBrowserFsRef.current = false;
-      showToast('当前环境受限无法自动全屏，请在新标签页打开后重试（桌面端可按 F11）');
-    }
-  }, [showToast]);
+      try {
+        const el = document.documentElement as HTMLElement & {
+          webkitRequestFullscreen?: () => Promise<void> | void;
+        };
+        if (el.requestFullscreen) {
+          await el.requestFullscreen();
+        } else if (el.webkitRequestFullscreen) {
+          await el.webkitRequestFullscreen();
+        } else {
+          explicitBrowserFsRef.current = false;
+          if (!suppressToast) {
+            showToast('当前浏览器不支持网页主动全屏，请使用浏览器菜单或 F11 全屏');
+          }
+          return false;
+        }
+        setIsBrowserFullscreen(true);
+        if (!suppressToast) {
+          showToast('已隐藏顶部标签进入浏览器全屏（左下角可随时退出）');
+        }
+        return true;
+      } catch {
+        explicitBrowserFsRef.current = false;
+        if (!suppressToast) {
+          showToast('当前环境受限无法自动全屏，请在新标签页打开后重试（桌面端可按 F11）');
+        }
+        return false;
+      }
+    },
+    [showToast]
+  );
 
   const exitBrowserFullscreen = useCallback(async () => {
     explicitBrowserFsRef.current = false;
@@ -2232,24 +2590,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [isBrowserFullscreen, enterBrowserFullscreen, exitBrowserFullscreen]);
 
   const exitFullscreen = useCallback(async () => {
+    // Only exit stage/music fullscreen; never exit browser fullscreen so the user stays in browser fullscreen
     setIsFullscreen(false);
-    // Keep browser chrome hidden if user explicitly entered Browser Fullscreen first!
-    if (explicitBrowserFsRef.current) {
-      return;
-    }
-    try {
-      const doc = document as Document & {
-        webkitFullscreenElement?: Element | null;
-        webkitExitFullscreen?: () => Promise<void> | void;
-      };
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
-        await doc.webkitExitFullscreen();
-      }
-    } catch {
-      // Ignore native exit errors if iframe or browser restricted it
-    }
   }, []);
 
   const toggleFullscreen = useCallback(async () => {
@@ -2257,25 +2599,30 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       await exitFullscreen();
       return;
     }
-    setIsFullscreen(true);
+
     const doc = document as Document & { webkitFullscreenElement?: Element | null };
-    if (document.fullscreenElement || doc.webkitFullscreenElement) {
+    const nativeActive = Boolean(
+      document.fullscreenElement || doc.webkitFullscreenElement
+    );
+
+    if (!nativeActive && !isBrowserFullscreen) {
+      // Step 1: Prioritize opening Browser Fullscreen first when not already in browser fullscreen
+      const enteredBrowserFs = await enterBrowserFullscreen(true);
+      if (enteredBrowserFs) {
+        showToast('已优先开启浏览器全屏，请再次点击「全屏展示」进入全屏');
+        return;
+      }
+      // Fallback if browser/iframe blocks native Fullscreen API
+      setIsFullscreen(true);
+      showToast('当前环境不支持浏览器全屏，已直接进入沉浸式全屏展示（按 ESC 或点击右上角退出）');
       return;
     }
-    try {
-      const el = document.documentElement as HTMLElement & {
-        webkitRequestFullscreen?: () => Promise<void> | void;
-      };
-      if (el.requestFullscreen) {
-        await el.requestFullscreen();
-      } else if (el.webkitRequestFullscreen) {
-        await el.webkitRequestFullscreen();
-      }
-    } catch {
-      // If browser/iframe blocks native requestFullscreen, immersive full-viewport mode still activates cleanly
-      showToast('已进入沉浸式全屏展示（按 ESC 或点击右上角退出）');
-    }
-  }, [isFullscreen, exitFullscreen, showToast]);
+
+    // Step 2: Already in Browser Fullscreen -> enter Fullscreen Presentation
+    explicitBrowserFsRef.current = true;
+    setIsBrowserFullscreen(true);
+    setIsFullscreen(true);
+  }, [isFullscreen, isBrowserFullscreen, exitFullscreen, enterBrowserFullscreen, showToast]);
 
   const refreshPendingMvTimelines = useCallback(async () => {
     const list = await loadPendingMvTimelines();
@@ -2617,7 +2964,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     return computeTheaterVisualState({
       phase: mvPhase,
       mvPhaseTime,
-      timeline: activeMv.timeline,
+      timeline: getEffectiveMvTimeline(activeMv.timeline, {
+        mvSkipIntro: Boolean(personalization.mvSkipIntro),
+        mvSkipMidBreak: Boolean(personalization.mvSkipMidBreak),
+        mvSkipOutro: Boolean(personalization.mvSkipOutro),
+      }),
       activeMidBreak,
       audioTime: currentTime,
       audioDuration: audioDur,
@@ -2631,6 +2982,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [
     activeMv,
     personalization.mvBackgroundEnabled,
+    personalization.mvSkipIntro,
+    personalization.mvSkipMidBreak,
+    personalization.mvSkipOutro,
     mvPhase,
     mvPhaseTime,
     activeMidBreak,
@@ -2659,12 +3013,29 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     if (mvPhase !== 'normal') {
       return mvPhaseTime;
     }
+    const willPlayIntro =
+      personalization.mvBackgroundEnabled !== false &&
+      !personalization.mvSkipIntro &&
+      !introDoneForPlayRef.current &&
+      activeMv.timeline.introEnabled &&
+      (activeMv.timeline.introEndSec || 0) > 0.5;
+    // Keep MV locked at 0:00 while waiting to play the intro so the post-intro frame never flashes
+    if (willPlayIntro && currentTime < 0.25) {
+      return 0;
+    }
     return computeSyncedMvTime(
       currentTime,
       activeMv.timeline,
       completedBreakIdsRef.current
     );
-  }, [activeMv, mvPhase, mvPhaseTime, currentTime]);
+  }, [
+    activeMv,
+    mvPhase,
+    mvPhaseTime,
+    currentTime,
+    personalization.mvBackgroundEnabled,
+    personalization.mvSkipIntro,
+  ]);
 
   const mvVideoMuted = mvTheaterVisual.mvAudioGain <= 0.002;
 
@@ -2729,10 +3100,19 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         ? audioEngine.element.duration
         : s.effectiveDuration;
     const liveMv = activeMvRef.current;
+    const liveWillPlayIntro =
+      !!liveMv &&
+      s.personalization.mvBackgroundEnabled !== false &&
+      !s.personalization.mvSkipIntro &&
+      !introDoneForPlayRef.current &&
+      liveMv.timeline.introEnabled &&
+      (liveMv.timeline.introEndSec || 0) > 0.5;
     const liveMvTargetTime = !liveMv
       ? 0
       : livePhase !== 'normal'
       ? mvPhaseTimeRef.current
+      : liveWillPlayIntro && liveAudioTime < 0.25
+      ? 0
       : computeSyncedMvTime(
           liveAudioTime,
           liveMv.timeline,
@@ -3046,10 +3426,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       removeFromQueue,
       clearQueue,
       importLocalFiles,
+      importRemoteMp3File,
+      webSearchSeedQuery,
+      openWebSongSearch,
       toggleFavorite,
       deleteTrack,
       updateTrackInfo,
       updateTrackCover,
+      updateTrackCoverFromDataUrl,
       updateTrackLyrics,
       translateTrackLyrics,
       isTranslatingLyrics,
@@ -3140,10 +3524,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       removeFromQueue,
       clearQueue,
       importLocalFiles,
+      importRemoteMp3File,
+      webSearchSeedQuery,
+      openWebSongSearch,
       toggleFavorite,
       deleteTrack,
       updateTrackInfo,
       updateTrackCover,
+      updateTrackCoverFromDataUrl,
       updateTrackLyrics,
       translateTrackLyrics,
       isTranslatingLyrics,

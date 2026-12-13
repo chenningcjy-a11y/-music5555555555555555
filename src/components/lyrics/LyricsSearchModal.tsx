@@ -308,14 +308,18 @@ export const LyricsSearchModal: React.FC<LyricsSearchModalProps> = ({
     >
       <div
         onClick={onClose}
-        className="absolute inset-0 bg-black/75 backdrop-blur-md"
+        className="absolute inset-0 bg-black/80"
       />
       <div
-        className={`relative z-10 bg-[#180711]/97 backdrop-blur-2xl flex flex-col shadow-2xl overflow-hidden transition-all ${
+        className={`relative z-10 bg-[#180711] flex flex-col shadow-2xl overflow-hidden ${
           isFullscreenModal
             ? 'w-screen h-[100dvh] rounded-none border-0'
             : 'w-[98vw] max-w-6xl h-[92dvh] border border-white/15 rounded-3xl'
         }`}
+        style={{
+          transform: 'translateZ(0)',
+          contain: 'layout style paint',
+        }}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-white/10 shrink-0">
@@ -580,6 +584,7 @@ export const LyricsSearchModal: React.FC<LyricsSearchModalProps> = ({
             className={`lg:col-span-6 overflow-y-auto lumina-scroll p-4 space-y-2.5 lg:border-r lg:border-white/10 ${
               mobileViewMode === 'preview' ? 'hidden lg:block' : 'block'
             }`}
+            style={{ contain: 'layout style paint' }}
           >
             {error && (
               <p className="text-xs text-rose-300/90 text-center py-3 px-3 bg-rose-500/10 border border-rose-500/20 rounded-2xl">
@@ -815,7 +820,10 @@ export const LyricsSearchModal: React.FC<LyricsSearchModalProps> = ({
                   </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto lumina-scroll p-5 space-y-2.5">
+                <div
+                  className="flex-1 overflow-y-auto lumina-scroll p-5 space-y-2.5"
+                  style={{ contain: 'layout style paint' }}
+                >
                   {parsedPreview.lines.map((line, idx) => (
                     <div
                       key={`${line.time}-${idx}`}

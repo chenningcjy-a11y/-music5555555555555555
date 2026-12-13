@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
@@ -8,12 +9,16 @@ import { performance } from 'node:perf_hooks';
 import {
   accumulateChunk,
   buildChunkPlan,
+  CHUNK_OVERLAP_SAMPLES,
+  createMdxScratchBuffers,
   encodeStereoWav,
   finalizeStems,
+  getPresetRefineDefaults,
   MDX_MODEL_CONFIG,
   stftChunkToTensor,
   tensorToIstftChunk,
 } from '../../src/audio/mdxDsp.ts';
+import type { StemSeparationRefineOptions } from '../../src/types/music.ts';
 
 export type ServerStemJobStatus =
   | 'queued'
@@ -51,6 +56,7 @@ export interface ServerStemJobPublic {
   instrumentalReady: boolean;
   vocalSizeBytes?: number;
   instrumentalSizeBytes?: number;
+  refineOptions?: StemSeparationRefineOptions;
 }
 
 interface ServerStemJobInternal extends ServerStemJobPublic {
@@ -189,9 +195,11 @@ async function getServerOrtSession(): Promise<import('onnxruntime-node').Inferen
   const ort = (ortMod as unknown as { default?: typeof ortMod }).default?.InferenceSession
     ? (ortMod as unknown as { default: typeof ortMod }).default
     : ortMod;
+  const cpuCount = Math.max(1, os.cpus()?.length || 2);
   cachedNodeOrtSession = await ort.InferenceSession.create(modelPath, {
     executionProviders: ['cpu'],
     enableCpuMemArena: false,
+    intraOpNumThreads: Math.max(1, Math.min(4, cpuCount > 1 ? cpuCount - 1 : 1)),
   });
   return cachedNodeOrtSession;
 }
@@ -275,6 +283,7 @@ function toPublicJob(job: ServerStemJobInternal): ServerStemJobPublic {
     instrumentalReady: job.instrumentalReady,
     vocalSizeBytes: job.vocalSizeBytes,
     instrumentalSizeBytes: job.instrumentalSizeBytes,
+    refineOptions: job.refineOptions,
   };
 }
 
@@ -479,8 +488,16 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
       return;
     }
 
+    const presetDefaults = getPresetRefineDefaults(
+      job.refineOptions?.qualityPreset || 'balanced'
+    );
+    const effectiveOverlap =
+      job.refineOptions?.overlapSamples ??
+      presetDefaults.overlapSamples ??
+      CHUNK_OVERLAP_SAMPLES;
+
     const totalSamples = mixL.length;
-    const plan = buildChunkPlan(totalSamples);
+    const plan = buildChunkPlan(totalSamples, effectiveOverlap);
     const totalChunks = plan.length;
     job.totalChunks = totalChunks;
 
@@ -509,6 +526,7 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
     const tensorData = new Float32Array(
       1 * 4 * MDX_MODEL_CONFIG.dimF * MDX_MODEL_CONFIG.framesPerChunk
     );
+    const dspScratch = createMdxScratchBuffers();
 
     const ortMod = await import('onnxruntime-node');
     const ort = (ortMod as unknown as { default?: typeof ortMod }).default?.Tensor
@@ -551,7 +569,9 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
       job.currentChunk = idx + 1;
       job.stepLabel = `${idx + 1}/${totalChunks}`;
       job.stageLabel = `正在分离人声与伴奏 (${idx + 1}/${totalChunks})`;
-      job.detailLabel = `UVR MDX-Net · Kim_Vocal_2 · 分段 ${idx + 1}/${totalChunks}`;
+      job.detailLabel = job.refineOptions?.aiProviderName
+        ? `${job.refineOptions.aiProviderName} 协同 + MDX-Net · 分段 ${idx + 1}/${totalChunks}`
+        : `UVR MDX-Net · Kim_Vocal_2 · 分段 ${idx + 1}/${totalChunks}`;
       if (idx === startIdx) {
         job.progress = Math.max(
           job.progress,
@@ -566,7 +586,7 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
       chunkInL.set(mixL.subarray(item.start, item.end), 0);
       chunkInR.set(mixR.subarray(item.start, item.end), 0);
 
-      stftChunkToTensor(chunkInL, chunkInR, tensorData);
+      stftChunkToTensor(chunkInL, chunkInR, tensorData, dspScratch);
       const inputTensor = new ort.Tensor('float32', tensorData, [
         1,
         4,
@@ -585,8 +605,23 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
       }
 
       const outTensor = outputs.output.data as Float32Array;
-      tensorToIstftChunk(outTensor, chunkOutL, chunkOutR, MDX_MODEL_CONFIG.compensate);
-      accumulateChunk(item, totalChunks, chunkOutL, chunkOutR, accL, accR, weightAcc);
+      tensorToIstftChunk(
+        outTensor,
+        chunkOutL,
+        chunkOutR,
+        MDX_MODEL_CONFIG.compensate,
+        dspScratch
+      );
+      accumulateChunk(
+        item,
+        totalChunks,
+        chunkOutL,
+        chunkOutR,
+        accL,
+        accR,
+        weightAcc,
+        effectiveOverlap
+      );
 
       const chunkElapsedMs = Math.max(1, performance.now() - chunkT0);
       elapsedMsSum += chunkElapsedMs;
@@ -624,11 +659,15 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
       if ((idx + 1) % 3 === 0 || idx + 1 === totalChunks) {
         await persistJobManifest(job);
       }
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
 
     job.status = 'encoding';
     job.progress = 94;
-    job.stageLabel = '正在封装人声与伴奏独立音轨 (WAV)';
+    job.stageLabel = job.refineOptions?.aiProviderName
+      ? `正在执行 ${job.refineOptions.aiProviderName} 声学残余降噪与 WAV 封装`
+      : '正在执行零相位去串音优化与音轨封装 (WAV)';
     job.detailLabel = '44.1kHz / 16-bit 立体声双轨输出';
     job.estimatedRemainingSec = 1;
     await persistJobManifest(job);
@@ -638,7 +677,8 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
       mixR,
       accL,
       accR,
-      weightAcc
+      weightAcc,
+      job.refineOptions
     );
 
     const vocalWav = encodeStereoWav(vocalL, vocalR, MDX_MODEL_CONFIG.sampleRate);
@@ -654,8 +694,11 @@ async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
     job.instrumentalSizeBytes = instWav.byteLength;
     job.progress = 100;
     job.status = 'completed';
-    job.stageLabel = '服务端 AI 音源分离完成';
-    job.detailLabel = '已生成独立 Vocal 与 Instrumental 音轨';
+    job.stageLabel = job.refineOptions?.aiProviderName
+      ? `${job.refineOptions.aiProviderName} 协同音源分离完成`
+      : '服务端 AI 音源分离完成';
+    job.detailLabel =
+      job.refineOptions?.aiAdvisorSummary || '已生成独立 Vocal 与 Instrumental 音轨';
     job.estimatedRemainingSec = 0;
     job.finishedAt = Date.now();
     await persistJobManifest(job);
@@ -711,6 +754,7 @@ export async function enqueueServerStemJob(params: {
   sourceTrackId?: string;
   sourceTrackTitle?: string;
   sourceTrackArtist?: string;
+  refineOptions?: StemSeparationRefineOptions;
 }): Promise<ServerStemJobPublic> {
   await initStemJobQueue();
 
@@ -742,6 +786,7 @@ export async function enqueueServerStemJob(params: {
     createdAt: Date.now(),
     vocalReady: false,
     instrumentalReady: false,
+    refineOptions: params.refineOptions,
     jobDir,
     inputFileName,
     vocalFileName: 'vocal.wav',
@@ -755,6 +800,63 @@ export async function enqueueServerStemJob(params: {
   pendingQueue.push(jobId);
   pumpQueue();
 
+  return toPublicJob(job);
+}
+
+export async function createCompletedRemoteStemJob(params: {
+  taskId?: string;
+  sourceTrackId?: string;
+  sourceTrackTitle?: string;
+  sourceTrackArtist?: string;
+  serviceName?: string;
+  vocalBuffer: Buffer;
+  instrumentalBuffer: Buffer;
+}): Promise<ServerStemJobPublic> {
+  await initStemJobQueue();
+
+  const jobId = crypto.randomUUID();
+  const jobDir = path.join(JOBS_ROOT, jobId);
+  await fsp.mkdir(jobDir, { recursive: true });
+
+  const vocalFileName = 'vocal.wav';
+  const instrumentalFileName = 'instrumental.wav';
+  await Promise.all([
+    fsp.writeFile(path.join(jobDir, vocalFileName), params.vocalBuffer),
+    fsp.writeFile(path.join(jobDir, instrumentalFileName), params.instrumentalBuffer),
+  ]);
+
+  const now = Date.now();
+  const job: ServerStemJobInternal = {
+    id: jobId,
+    taskId: params.taskId,
+    sourceTrackId: params.sourceTrackId,
+    sourceTrackTitle: params.sourceTrackTitle,
+    sourceTrackArtist: params.sourceTrackArtist,
+    status: 'completed',
+    progress: 100,
+    stageLabel: params.serviceName
+      ? `${params.serviceName} 分离完成`
+      : '外部 AI 分离完成',
+    detailLabel: '已保存独立 Vocal 与 Instrumental 音轨',
+    estimatedRemainingSec: 0,
+    paused: false,
+    cancelled: false,
+    createdAt: now,
+    startedAt: now,
+    finishedAt: now,
+    vocalReady: true,
+    instrumentalReady: true,
+    vocalSizeBytes: params.vocalBuffer.byteLength,
+    instrumentalSizeBytes: params.instrumentalBuffer.byteLength,
+    jobDir,
+    inputFileName: 'input.bin',
+    vocalFileName,
+    instrumentalFileName,
+    ckptFileName: 'ckpt.bin',
+  };
+
+  jobsMap.set(jobId, job);
+  await persistJobManifest(job);
   return toPublicJob(job);
 }
 

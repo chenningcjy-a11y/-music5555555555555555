@@ -1,8 +1,10 @@
 import {
   AnimationIntensity,
   AudioDspSettings,
+  LiquidTypographySettings,
   MvMidBreakRange,
   MvTheaterPhase,
+  StemSeparationQuality,
 } from './music';
 
 export type AiSubTab = 'assistant' | 'toolbox' | 'providers' | 'history';
@@ -22,6 +24,7 @@ export interface ModelCapabilities {
   dspPlanning: boolean;
   audioInputAnalysis: boolean;
   stemSeparation: boolean;
+  stemSeparationAssist?: boolean;
   note?: string;
 }
 
@@ -55,7 +58,11 @@ export interface AiProviderConfig {
   updatedAt: number;
 }
 
-export type StemServiceKind = 'builtin-mdx' | 'remote-demucs-http' | 'none';
+export type StemServiceKind =
+  | 'builtin-mdx'
+  | 'custom-ai-hybrid'
+  | 'remote-demucs-http'
+  | 'none';
 
 export interface StemServiceConfig {
   id: string;
@@ -71,6 +78,14 @@ export interface StemServiceConfig {
   connectionStatus: ProviderConnectionStatus;
   lastError?: string;
   lastCheckedAt?: number;
+  aiProviderId?: string;
+  qualityPreset?: StemSeparationQuality;
+  requestFormat?: 'multipart' | 'json-base64';
+  fileFieldName?: string;
+  authHeaderName?: string;
+  authPrefix?: string;
+  customHeadersJson?: string;
+  extraParamsJson?: string;
 }
 
 export type AiTaskCategory =
@@ -114,9 +129,31 @@ export interface MvExportTaskConfig {
   showBilingual: boolean;
   showWordSync: boolean;
   fontPreset?: string;
+  liquidTypography?: LiquidTypographySettings;
   animationIntensity: AnimationIntensity;
   mvUiFadeInSec?: number;
   mvUiFadeOutSec?: number;
+}
+
+export interface MvExportAlignmentVerification {
+  verifiedAt: number;
+  passed: boolean;
+  status: 'passed' | 'warning' | 'failed';
+  summary: string;
+  mvIncludedRequested: boolean;
+  mvAssetLoaded: boolean;
+  mvFrameCoveragePct: number;
+  maxMvDriftMs: number;
+  avgMvDriftMs: number;
+  audioVideoDeltaMs: number;
+  lyricCuesChecked: number;
+  lyricCuesAligned: number;
+  maxLyricDriftMs: number;
+  containerDurationSec: number;
+  expectedDurationSec: number;
+  containerVideoValid: boolean;
+  renderFpsAvg: number;
+  notes: string[];
 }
 
 export interface MvExportResultMeta {
@@ -130,6 +167,8 @@ export interface MvExportResultMeta {
   deliveryMode: MvExportDeliveryMode;
   manifestPaths?: Array<{ path: string; sizeText: string }>;
   savedToLocalFolderName?: string;
+  alignmentVerification?: MvExportAlignmentVerification;
+  cacheDeletedAt?: number;
   createdAt: number;
 }
 
@@ -159,6 +198,10 @@ export interface MvExportCheckpointMeta {
   includeMvMidBreaks: boolean;
   includeMvOutro: boolean;
   hasMvVideo: boolean;
+  mvCheckpointVerified?: boolean;
+  mvFramesDrawn?: number;
+  mvId?: string | null;
+  mvFileName?: string | null;
   nextFrameIdx: number;
   phase: MvTheaterPhase;
   mvPhaseTime: number;
@@ -263,7 +306,7 @@ export interface AiTaskRecord {
   trackTitle?: string; // display alias kept synchronized with sourceTrackTitle
 
   // Execution metadata
-  engineMode?: 'auto' | 'local' | 'server' | 'remote-demucs-http';
+  engineMode?: 'auto' | 'local' | 'server' | 'remote-demucs-http' | 'custom-ai-hybrid';
   engineLabel?: string;
   backendJobId?: string;
   createdAt: number;
@@ -290,6 +333,8 @@ export interface AiTaskRecord {
     createdAt: number;
     vocalSizeBytes: number;
     instrumentalSizeBytes: number;
+    qualityPreset?: StemSeparationQuality;
+    aiAdvisorSummary?: string;
   };
   mvExportConfig?: MvExportTaskConfig;
   mvExportResult?: MvExportResultMeta;
@@ -301,6 +346,9 @@ export interface AiTaskRecord {
     subAction?: string;
     targetTrackId?: string;
     engineMode?: 'auto' | 'local' | 'server';
+    serviceId?: string;
+    aiProviderId?: string;
+    qualityPreset?: StemSeparationQuality;
     extra?: Record<string, unknown>;
   };
 }
@@ -322,4 +370,27 @@ export interface AudioAnalysisResult {
   curatedSummary: string;
   tags: string[];
   analyzedFromAudio: boolean;
+}
+
+export interface EncryptedAiKeyEnvelope {
+  format: 'lumina-ai-vault-encrypted-v1';
+  kdf: 'scrypt';
+  alg: 'aes-256-gcm';
+  salt: string;
+  iv: string;
+  tag: string;
+  ciphertext: string;
+  keyCount: number;
+}
+
+export interface AiVaultBackupPackage {
+  format: 'lumina-ai-center-package';
+  version: 1;
+  exportedAt: number;
+  builtinPreferredModel: string;
+  defaultProviderId: string | null;
+  providers: Array<Omit<AiProviderConfig, 'hasKey'>>;
+  activeStemServiceId: string | null;
+  stemServices: Array<Omit<StemServiceConfig, 'hasKey'>>;
+  encryptedVault?: EncryptedAiKeyEnvelope;
 }

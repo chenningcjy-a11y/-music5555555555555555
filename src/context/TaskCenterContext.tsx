@@ -7,7 +7,8 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { MDX_MODEL_CONFIG } from '../audio/mdxDsp';
+import { getPresetRefineDefaults, MDX_MODEL_CONFIG } from '../audio/mdxDsp';
+import { fetchProviders, inferClientModelCapabilities } from '../services/ai';
 import {
   cancelServerStemJobApi,
   checkStemSeparationPreflight,
@@ -17,6 +18,7 @@ import {
   executeRemoteDemucsSeparation,
   fetchServerStemJobStatus,
   pauseServerStemJobApi,
+  requestAiSeparationPlan,
   resolveEffectiveSeparationBackend,
   resumeServerStemJobApi,
   ServerStemJobDto,
@@ -24,20 +26,24 @@ import {
 } from '../services/ai/musicSeparationService';
 import { buildStandalonePlayerHtml } from '../services/standalonePlayerHtml';
 import {
+  STAGE_QUALITY_DIMENSIONS,
   StageRenderController,
   StageRenderPausedError,
   StageVideoQuality,
   startStageVideoRender,
+  verifyMvExportCheckpoint,
 } from '../services/stageVideoRenderer';
 import {
   clearAiTasks,
   clearMvExportCheckpoint,
   deleteAiTaskById,
+  deleteMvExportResultAndCheckpoints,
   getAllAiTasks,
   getAudioBlob,
-  getMvExportCheckpointMeta,
+  getMvBlobById,
   getMvExportResult,
   getMvRecordById,
+  getTrackById,
   getTrackMvs,
   loadMvExportCheckpoint,
   saveAiTask,
@@ -57,6 +63,8 @@ import {
   AnimationIntensity,
   FontPresetId,
   SeparationEngineMode,
+  StemSeparationQuality,
+  StemSeparationRefineOptions,
   TrackMetadata,
   TrackMvRecord,
   TrackStemsRecord,
@@ -83,6 +91,125 @@ export function isActiveTaskStatus(status: AiTaskStatus): boolean {
 
 export function isRunningOrQueuedStatus(status: AiTaskStatus): boolean {
   return status === 'queued' || status === 'running' || status === 'paused';
+}
+
+async function resolveHydratedMvRecord(
+  trackId: string,
+  preferredMvId?: string | null,
+  candidate?: TrackMvRecord | null
+): Promise<TrackMvRecord | null> {
+  const hydrateRecord = async (
+    rec: TrackMvRecord | null | undefined
+  ): Promise<TrackMvRecord | null> => {
+    if (!rec) return null;
+    if (rec.videoBlob && rec.videoBlob.size > 0) return rec;
+    if (rec.sourceType === 'local') {
+      const blob = await getMvBlobById(rec.id);
+      if (blob && blob.size > 0) {
+        return { ...rec, videoBlob: blob };
+      }
+    }
+    if (rec.externalUrl) return rec;
+    return null;
+  };
+
+  const hydratedCandidate = await hydrateRecord(candidate);
+  if (hydratedCandidate) return hydratedCandidate;
+
+  if (preferredMvId) {
+    const byId = await hydrateRecord(await getMvRecordById(preferredMvId));
+    if (byId) return byId;
+  }
+
+  const allMvs = await getTrackMvs(trackId);
+  const prioritized = [
+    ...allMvs.filter((m) => m.isActive),
+    ...allMvs.filter((m) => !m.isActive),
+  ];
+  for (const item of prioritized) {
+    const hydrated = await hydrateRecord(item);
+    if (hydrated) return hydrated;
+  }
+
+  return null;
+}
+
+async function inspectMvAndVerifyCheckpoint(params: {
+  taskId: string;
+  trackId: string;
+  rawConfig: MvExportTaskConfig;
+  mvCandidate?: TrackMvRecord | null;
+  forceMvIfTrackHasOne?: boolean;
+}) {
+  const { taskId, trackId, rawConfig, mvCandidate, forceMvIfTrackHasOne } = params;
+  const hydratedMv = await resolveHydratedMvRecord(
+    trackId,
+    rawConfig.mvId,
+    mvCandidate || null
+  );
+  const hasStoredMv = Boolean(
+    hydratedMv && (hydratedMv.videoBlob || hydratedMv.externalUrl)
+  );
+  const effectiveIncludeMv = Boolean(
+    rawConfig.includeMvInVideo ||
+      rawConfig.mvId ||
+      (forceMvIfTrackHasOne && hasStoredMv)
+  );
+
+  const effectiveConfig: MvExportTaskConfig = {
+    ...rawConfig,
+    includeMvInVideo: effectiveIncludeMv,
+    mvId: effectiveIncludeMv && hydratedMv ? hydratedMv.id : null,
+  };
+
+  const dims =
+    STAGE_QUALITY_DIMENSIONS[effectiveConfig.quality as StageVideoQuality] ||
+    STAGE_QUALITY_DIMENSIONS['720p'];
+  const cp = await loadMvExportCheckpoint(taskId);
+  if (!cp) {
+    return {
+      effectiveConfig,
+      hydratedMv: effectiveIncludeMv ? hydratedMv : null,
+      hasStoredMv,
+      checkpoint: null,
+      hadStaleCheckpoint: false,
+      mvLoadedInCheckpoint: false,
+      reason: '暂无已保存断点',
+    };
+  }
+
+  const validation = verifyMvExportCheckpoint({
+    meta: cp.meta,
+    batches: cp.batches,
+    expectedWidth: dims.width,
+    expectedHeight: dims.height,
+    expectedFps: effectiveConfig.fps,
+    expectMv: effectiveIncludeMv,
+    expectedMvId: hydratedMv?.id || null,
+  });
+
+  if (!validation.valid || (effectiveIncludeMv && !validation.mvLoaded)) {
+    await clearMvExportCheckpoint(taskId);
+    return {
+      effectiveConfig,
+      hydratedMv: effectiveIncludeMv ? hydratedMv : null,
+      hasStoredMv,
+      checkpoint: null,
+      hadStaleCheckpoint: true,
+      mvLoadedInCheckpoint: false,
+      reason: validation.reason,
+    };
+  }
+
+  return {
+    effectiveConfig,
+    hydratedMv: effectiveIncludeMv ? hydratedMv : null,
+    hasStoredMv,
+    checkpoint: cp,
+    hadStaleCheckpoint: false,
+    mvLoadedInCheckpoint: validation.mvLoaded,
+    reason: validation.reason,
+  };
 }
 
 interface TaskRunnerHandle {
@@ -123,7 +250,12 @@ interface TaskCenterContextValue {
 
   enqueueStemSeparationTask: (
     track: TrackMetadata,
-    options?: { engineMode?: SeparationEngineMode }
+    options?: {
+      engineMode?: SeparationEngineMode;
+      serviceId?: string;
+      aiProviderId?: string;
+      qualityPreset?: StemSeparationQuality;
+    }
   ) => Promise<string>;
   enqueueMvExportTask: (params: EnqueueMvExportParams) => Promise<string>;
   getActiveStemTaskForTrack: (trackId: string) => AiTaskRecord | undefined;
@@ -148,6 +280,7 @@ interface TaskCenterContextValue {
   retryTask: (taskId: string) => Promise<void>;
   deleteTaskRecord: (taskId: string) => Promise<void>;
   deleteTaskStemResult: (taskId: string) => Promise<void>;
+  deleteTaskMvExportResult: (taskId: string) => Promise<number>;
   clearCompletedOrAllTasks: () => Promise<void>;
   reloadTasksFromStorage: () => Promise<void>;
 }
@@ -315,7 +448,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
       jobId: string,
       sourceTrackId: string,
       sourceTrackTitle: string,
-      durationSec: number
+      durationSec: number,
+      refineOptions?: StemSeparationRefineOptions
     ) => {
       const ctrl = new AbortController();
       runnersRef.current.set(taskId, {
@@ -396,10 +530,12 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
               estimatedRemainingSec: 1,
             });
 
+            const effectiveRefine = refineOptions || job.refineOptions;
             const record = await downloadServerStemsAndSave({
               jobId,
               trackId: sourceTrackId,
               duration: durationSec,
+              refineOptions: effectiveRefine,
               signal: ctrl.signal,
             });
 
@@ -414,6 +550,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
               createdAt: record.createdAt,
               vocalSizeBytes: record.vocalBlob.size,
               instrumentalSizeBytes: record.instrumentalBlob.size,
+              qualityPreset: record.qualityPreset,
+              aiAdvisorSummary: record.aiAdvisorSummary,
             };
 
             finishTask(taskId, 'completed', {
@@ -465,7 +603,11 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
   }, []);
 
   const launchServerStemExecution = useCallback(
-    async (taskId: string, track: TrackMetadata) => {
+    async (
+      taskId: string,
+      track: TrackMetadata,
+      refineOptions?: StemSeparationRefineOptions
+    ) => {
       const ctrl = new AbortController();
       runnersRef.current.set(taskId, {
         kind: 'server-stem',
@@ -477,9 +619,11 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           taskId,
           {
             status: 'running',
-            progress: 2,
+            progress: 8,
             stageLabel: '正在读取曲目音频并上传至服务端后台队列',
-            engineLabel: '服务端 ONNX Runtime (后台持久化队列)',
+            engineLabel: refineOptions?.aiProviderName
+              ? `${refineOptions.aiProviderName} 协同 · 服务端 ONNX Runtime`
+              : '服务端 ONNX Runtime (后台持久化队列)',
           },
           '提交服务端后台队列'
         );
@@ -493,6 +637,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           taskId,
           track,
           audioBlob,
+          refineOptions,
           signal: ctrl.signal,
         });
 
@@ -520,7 +665,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           job.id,
           track.id,
           track.title,
-          track.duration
+          track.duration,
+          refineOptions
         );
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
@@ -540,7 +686,12 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const launchLocalWorkerStemExecution = useCallback(
-    (taskId: string, track: TrackMetadata, allowServerFallback: boolean) => {
+    (
+      taskId: string,
+      track: TrackMetadata,
+      allowServerFallback: boolean,
+      refineOptions?: StemSeparationRefineOptions
+    ) => {
       const runnerHandle: TaskRunnerHandle = {
         kind: 'local-worker-stem',
         paused: false,
@@ -556,9 +707,11 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             taskId,
             {
               status: 'running',
-              progress: 4,
+              progress: 8,
               stageLabel: '正在解码音频为 44.1kHz 立体声波形',
-              engineLabel: '本地 Web Worker (独立线程)',
+              engineLabel: refineOptions?.aiProviderName
+                ? `${refineOptions.aiProviderName} 协同 · 本地 Web Worker`
+                : '本地 Web Worker (独立线程)',
             },
             '本地解码音频'
           );
@@ -616,22 +769,27 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
                 const instrumentalBlob = new Blob([data.instrumentalWavBuffer], {
                   type: 'audio/wav',
                 });
+                const resolvedModelName = refineOptions?.aiProviderName
+                  ? `${refineOptions.aiProviderName} 协同 + ${MDX_MODEL_CONFIG.name}`
+                  : MDX_MODEL_CONFIG.name;
                 const record: TrackStemsRecord = {
                   trackId: track.id,
                   vocalBlob,
                   instrumentalBlob,
                   modelId: MDX_MODEL_CONFIG.id,
-                  modelName: MDX_MODEL_CONFIG.name,
+                  modelName: resolvedModelName,
                   engineUsed: data.engineUsed,
                   duration: data.duration,
                   createdAt: Date.now(),
+                  qualityPreset: refineOptions?.qualityPreset,
+                  aiAdvisorSummary: refineOptions?.aiAdvisorSummary,
                 };
                 await saveTrackStems(record);
                 await refreshStemMetas(track.id, true);
 
                 finishTask(taskId, 'completed', {
                   stageLabel: '本地 AI 音源分离完成',
-                  resultSummary: `已生成「${track.title}」的独立人声与伴奏音轨`,
+                  resultSummary: `已生成「${track.title}」的独立人声与伴奏音轨 (${resolvedModelName})`,
                   stemMeta: {
                     trackId: track.id,
                     modelId: record.modelId,
@@ -641,6 +799,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
                     createdAt: record.createdAt,
                     vocalSizeBytes: vocalBlob.size,
                     instrumentalSizeBytes: instrumentalBlob.size,
+                    qualityPreset: record.qualityPreset,
+                    aiAdvisorSummary: record.aiAdvisorSummary,
                   },
                 });
                 showToast(`「${track.title}」人声与伴奏分离完成`);
@@ -662,6 +822,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
               leftBuffer: leftBuf,
               rightBuffer: rightBuf,
               duration: decoded.duration,
+              refineOptions,
             };
             worker.postMessage(startMsg, [leftBuf, rightBuf]);
           });
@@ -682,7 +843,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
               },
               '自动回退至服务端分离队列'
             );
-            await launchServerStemExecution(taskId, track);
+            await launchServerStemExecution(taskId, track, refineOptions);
           } else {
             finishTask(taskId, 'error', {
               stageLabel: '本地浏览器音源分离失败',
@@ -707,7 +868,12 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const launchRemoteDemucsExecution = useCallback(
-    async (taskId: string, track: TrackMetadata, serviceName: string) => {
+    async (
+      taskId: string,
+      track: TrackMetadata,
+      serviceId: string | undefined,
+      serviceName: string
+    ) => {
       const ctrl = new AbortController();
       runnersRef.current.set(taskId, {
         kind: 'abort-controller',
@@ -720,22 +886,24 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           {
             status: 'running',
             progress: 18,
-            stageLabel: `正在上传音频至外部服务 (${serviceName})`,
+            stageLabel: `正在上传音频至自定义分离服务 (${serviceName})`,
             engineLabel: serviceName,
           },
           `上传至 ${serviceName}`
         );
 
         const record = await executeRemoteDemucsSeparation({
+          taskId,
           track,
+          serviceId,
           serviceName,
           signal: ctrl.signal,
         });
 
         await refreshStemMetas(track.id, true);
         finishTask(taskId, 'completed', {
-          stageLabel: '外部 AI 音源分离完成',
-          resultSummary: `已生成「${track.title}」的独立人声与伴奏音轨`,
+          stageLabel: '自定义 HTTP AI 音源分离完成',
+          resultSummary: `已生成「${track.title}」的独立人声与伴奏音轨 (${record.modelName})`,
           stemMeta: {
             trackId: track.id,
             modelId: record.modelId,
@@ -756,7 +924,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           });
         } else {
           finishTask(taskId, 'error', {
-            stageLabel: '外部音源分离失败',
+            stageLabel: '自定义 HTTP 音源分离失败',
             errorMessage: err instanceof Error ? err.message : '外部分离服务失败',
           });
         }
@@ -765,13 +933,169 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
     [finishTask, refreshStemMetas, showToast, updateTask]
   );
 
+  const executeStemPipeline = useCallback(
+    async (params: {
+      taskId: string;
+      track: TrackMetadata;
+      effectiveMode: SeparationEngineMode;
+      resolvedBackend: 'server' | 'local-worker' | 'remote-demucs-http';
+      serviceId?: string;
+      serviceName: string;
+      serviceKind: 'builtin-mdx' | 'custom-ai-hybrid' | 'remote-demucs-http' | 'none';
+      aiProviderId?: string;
+      qualityPreset: StemSeparationQuality;
+    }) => {
+      const {
+        taskId,
+        track,
+        effectiveMode,
+        resolvedBackend,
+        serviceId,
+        serviceName,
+        serviceKind,
+        aiProviderId,
+        qualityPreset,
+      } = params;
+
+      if (resolvedBackend === 'remote-demucs-http') {
+        await launchRemoteDemucsExecution(taskId, track, serviceId, serviceName);
+        return;
+      }
+
+      let refineOptions: StemSeparationRefineOptions = getPresetRefineDefaults(qualityPreset);
+      const useAiAdvisor =
+        serviceKind === 'custom-ai-hybrid' || Boolean(aiProviderId);
+
+      if (useAiAdvisor) {
+        const planCtrl = new AbortController();
+        runnersRef.current.set(taskId, {
+          kind: 'abort-controller',
+          abortController: planCtrl,
+        });
+
+        try {
+          updateTask(
+            taskId,
+            {
+              status: 'running',
+              progress: 4,
+              stageLabel: '正在调用自定义 AI 分析曲目声学特征与分离策略…',
+            },
+            '启动自定义 AI 声学策略规划'
+          );
+
+          const audioBlob = await getAudioBlob(track.id);
+          if (!audioBlob) {
+            throw new Error('本地曲库中未找到该曲目的音频数据');
+          }
+
+          let includeAudioClip = false;
+          try {
+            const pData = await fetchProviders();
+            const chosen =
+              (aiProviderId
+                ? pData.providers.find((p) => p.id === aiProviderId)
+                : null) ||
+              pData.providers.find((p) => p.id === pData.defaultProviderId) ||
+              pData.providers[0];
+            if (chosen) {
+              includeAudioClip = Boolean(
+                inferClientModelCapabilities(chosen.kind, chosen.model)
+                  .audioInputAnalysis
+              );
+            }
+          } catch {
+            includeAudioClip = false;
+          }
+
+          const plan = await requestAiSeparationPlan({
+            track,
+            audioBlob,
+            providerId: aiProviderId,
+            qualityPreset,
+            includeAudioClip,
+            signal: planCtrl.signal,
+          });
+
+          if (planCtrl.signal.aborted) {
+            finishTask(taskId, 'cancelled', {
+              stageLabel: '任务已取消',
+              errorMessage: '用户取消任务',
+            });
+            return;
+          }
+
+          refineOptions = plan.refineOptions;
+          updateTask(
+            taskId,
+            {
+              providerName: `${plan.providerName} · 协同`,
+              modelName: `${plan.providerName} 协同 + ${MDX_MODEL_CONFIG.name}`,
+              stageLabel: `已应用 ${plan.providerName} 声学分离策略，正在进入分离推理…`,
+            },
+            `AI 声学分离策略已生成 (${plan.modelUsed || plan.providerName})`,
+          );
+        } catch (err) {
+          if (
+            planCtrl.signal.aborted ||
+            (err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            finishTask(taskId, 'cancelled', {
+              stageLabel: '任务已取消',
+              errorMessage: '用户取消任务',
+            });
+            return;
+          }
+          const reason = err instanceof Error ? err.message : 'AI 接口调用异常';
+          refineOptions = {
+            ...getPresetRefineDefaults(qualityPreset),
+            aiAdvisorSummary: `AI 策略规划未响应（${reason}），已自动切换为「${qualityPreset}」精细自适应声学参数`,
+          };
+          updateTask(
+            taskId,
+            {
+              stageLabel: 'AI 策略规划未响应，已自动回退至预设声学优化参数',
+            },
+            `AI 策略回退：${reason}`
+          );
+        }
+      }
+
+      if (resolvedBackend === 'local-worker') {
+        launchLocalWorkerStemExecution(
+          taskId,
+          track,
+          effectiveMode === 'auto',
+          refineOptions
+        );
+      } else {
+        await launchServerStemExecution(taskId, track, refineOptions);
+      }
+    },
+    [
+      finishTask,
+      launchLocalWorkerStemExecution,
+      launchRemoteDemucsExecution,
+      launchServerStemExecution,
+      updateTask,
+    ]
+  );
+
   const enqueueStemSeparationTask = useCallback(
     async (
       track: TrackMetadata,
-      options?: { engineMode?: SeparationEngineMode }
+      options?: {
+        engineMode?: SeparationEngineMode;
+        serviceId?: string;
+        aiProviderId?: string;
+        qualityPreset?: StemSeparationQuality;
+      }
     ): Promise<string> => {
       const effectiveMode = options?.engineMode || separationEngineMode;
-      const preflight = await checkStemSeparationPreflight(track);
+      const preflight = await checkStemSeparationPreflight(track, {
+        serviceIdOverride: options?.serviceId,
+        aiProviderIdOverride: options?.aiProviderId,
+      });
       if (!preflight.ok) {
         const msg = preflight.error || '音源分离前置检查未通过';
         showToast(msg);
@@ -782,6 +1106,11 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         effectiveMode,
         preflight.serviceKind
       );
+      const effectiveQuality: StemSeparationQuality =
+        options?.qualityPreset ||
+        preflight.qualityPreset ||
+        (preflight.serviceKind === 'custom-ai-hybrid' ? 'ultra-clean' : 'balanced');
+      const effectiveAiProviderId = options?.aiProviderId ?? preflight.aiProviderId;
 
       const now = Date.now();
       const taskId = makeTaskId();
@@ -791,9 +1120,11 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         category: 'stem_separation',
         providerName: preflight.serviceName,
         modelName:
-          preflight.serviceKind === 'builtin-mdx'
-            ? MDX_MODEL_CONFIG.name
-            : preflight.serviceName,
+          preflight.serviceKind === 'remote-demucs-http'
+            ? preflight.serviceName
+            : preflight.serviceKind === 'custom-ai-hybrid'
+            ? `自定义 AI 协同 + ${MDX_MODEL_CONFIG.name}`
+            : MDX_MODEL_CONFIG.name,
         sourceTrackId: track.id,
         sourceTrackTitle: track.title,
         sourceTrackArtist: track.artist,
@@ -811,13 +1142,17 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         engineMode:
           preflight.serviceKind === 'remote-demucs-http'
             ? 'remote-demucs-http'
+            : preflight.serviceKind === 'custom-ai-hybrid'
+            ? 'custom-ai-hybrid'
             : effectiveMode,
         engineLabel:
-          resolvedBackend === 'server'
+          resolvedBackend === 'remote-demucs-http'
+            ? preflight.serviceName
+            : preflight.serviceKind === 'custom-ai-hybrid'
+            ? `自定义 AI 协同 · ${resolvedBackend === 'server' ? '服务端 ONNX' : '本地 Web Worker'}`
+            : resolvedBackend === 'server'
             ? '服务端 ONNX Runtime'
-            : resolvedBackend === 'local-worker'
-            ? '本地 Web Worker'
-            : preflight.serviceName,
+            : '本地 Web Worker',
         createdAt: now,
         startedAt: now,
         status: 'queued',
@@ -828,37 +1163,38 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           {
             timestamp: now,
             stage: '创建独立音源分离任务',
-            detail: `${track.title} — ${track.artist} (${preflight.format})`,
+            detail: `${track.title} — ${track.artist} (${preflight.format} · 策略 ${effectiveQuality})`,
           },
         ],
         replayPayload: {
           category: 'stem_separation',
           targetTrackId: track.id,
           engineMode: effectiveMode,
+          serviceId: preflight.serviceId,
+          aiProviderId: effectiveAiProviderId,
+          qualityPreset: effectiveQuality,
         },
       };
 
       setTasks((prev) => [initialTask, ...prev].slice(0, 200));
       await saveAiTask(initialTask);
 
-      if (resolvedBackend === 'remote-demucs-http') {
-        void launchRemoteDemucsExecution(taskId, track, preflight.serviceName);
-      } else if (resolvedBackend === 'local-worker') {
-        launchLocalWorkerStemExecution(taskId, track, effectiveMode === 'auto');
-      } else {
-        void launchServerStemExecution(taskId, track);
-      }
+      void executeStemPipeline({
+        taskId,
+        track,
+        effectiveMode,
+        resolvedBackend,
+        serviceId: preflight.serviceId,
+        serviceName: preflight.serviceName,
+        serviceKind: preflight.serviceKind,
+        aiProviderId: effectiveAiProviderId,
+        qualityPreset: effectiveQuality,
+      });
 
       showToast(`已为「${track.title}」创建独立分离任务`);
       return taskId;
     },
-    [
-      launchLocalWorkerStemExecution,
-      launchRemoteDemucsExecution,
-      launchServerStemExecution,
-      separationEngineMode,
-      showToast,
-    ]
+    [executeStemPipeline, separationEngineMode, showToast]
   );
 
   const beginAdHocTask = useCallback((params: BeginAdHocTaskParams) => {
@@ -951,10 +1287,10 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
               status: 'running',
               errorMessage: undefined,
               stageLabel: resumeFromCheckpoint
-                ? '正在检查断点缓存与 MV 资源…'
+                ? '正在检测断点是否已载入 MV 及素材完整性…'
                 : '正在加载原曲音频与 MV 素材…',
             },
-            resumeFromCheckpoint ? '恢复后台 MV 导出任务' : '开始后台 MV 导出任务'
+            resumeFromCheckpoint ? '检测 MV 载入状态与断点缓存' : '开始后台 MV 导出任务'
           );
 
           const audioBlob = await getAudioBlob(track.id);
@@ -962,26 +1298,72 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             throw new Error('本地曲库中未找到该曲目的音频数据，无法导出。');
           }
 
-          let mvRecord = mvRecordInput;
-          if (config.includeMvInVideo && !mvRecord) {
-            if (config.mvId) {
-              mvRecord = (await getMvRecordById(config.mvId)) || null;
-            }
-            if (!mvRecord) {
-              const allMvs = await getTrackMvs(track.id);
-              mvRecord = allMvs.find((m) => m.isActive) || allMvs[0] || null;
-            }
+          const inspection = await inspectMvAndVerifyCheckpoint({
+            taskId,
+            trackId: track.id,
+            rawConfig: config,
+            mvCandidate: mvRecordInput,
+            forceMvIfTrackHasOne: resumeFromCheckpoint,
+          });
+          const effectiveConfig = inspection.effectiveConfig;
+          const mvRecord = inspection.hydratedMv;
+
+          if (effectiveConfig.includeMvInVideo && (!mvRecord || (!mvRecord.videoBlob && !mvRecord.externalUrl))) {
+            throw new Error(
+              '未能装载该歌曲的 MV 视频资源，已中止后台导出以避免生成纯封面视频，请在曲库或 MV 页面重新关联后重试。'
+            );
           }
 
           let loadedCp: Awaited<ReturnType<typeof loadMvExportCheckpoint>> = null;
           if (resumeFromCheckpoint) {
-            loadedCp = await loadMvExportCheckpoint(taskId);
-            if (loadedCp && loadedCp.meta.nextFrameIdx > 0) {
+            if (inspection.checkpoint) {
+              loadedCp = inspection.checkpoint;
               hasCheckpointSaved = true;
               latestPercent = Math.min(
                 96,
-                Math.round((loadedCp.meta.nextFrameIdx / Math.max(1, loadedCp.meta.totalFrames)) * 96)
+                Math.round(
+                  (loadedCp.meta.nextFrameIdx / Math.max(1, loadedCp.meta.totalFrames)) * 96
+                )
               );
+              updateTask(
+                taskId,
+                {
+                  status: 'running',
+                  progress: latestPercent,
+                  mvExportConfig: effectiveConfig,
+                  hasResumableCheckpoint: true,
+                  stageLabel: effectiveConfig.includeMvInVideo
+                    ? `已检测断点已载入 MV（${latestPercent}%），正在继续下载合成…`
+                    : `已检测断点完整（${latestPercent}%），正在继续合成…`,
+                },
+                effectiveConfig.includeMvInVideo
+                  ? '检测已载入 MV，继续断点导出'
+                  : '检测断点有效，继续导出'
+              );
+            } else {
+              loadedCp = null;
+              hasCheckpointSaved = false;
+              latestPercent = 0;
+              updateTask(
+                taskId,
+                {
+                  status: 'running',
+                  progress: 0,
+                  mvExportConfig: effectiveConfig,
+                  hasResumableCheckpoint: false,
+                  stageLabel: inspection.hadStaleCheckpoint
+                    ? `检测到旧断点未载入完整 MV（${inspection.reason}），已自动清除并重新从头下载…`
+                    : '未检测到含 MV 的有效断点，正在从头下载导出（强制载入 MV）…',
+                },
+                inspection.hadStaleCheckpoint
+                  ? '检测未载入 MV，已清除旧断点并重新下载'
+                  : '未找到断点，从头重新导出 MV'
+              );
+              if (inspection.hadStaleCheckpoint) {
+                showToast(
+                  `「${track.title}」检测到旧断点未载入 MV，已自动清除并重新从头下载`
+                );
+              }
             }
           }
 
@@ -1017,21 +1399,23 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           const ctrl = startStageVideoRender({
             track,
             audioBlob,
-            mvRecord: config.includeMvInVideo ? mvRecord : null,
-            includeMvInVideo: Boolean(config.includeMvInVideo && mvRecord),
-            includeMvIntro: config.includeMvIntro,
-            includeMvMidBreaks: config.includeMvMidBreaks,
-            includeMvOutro: config.includeMvOutro,
-            showBilingual: config.showBilingual,
-            showWordSync: config.showWordSync,
-            fontPreset: (config.fontPreset as FontPresetId | undefined) || 'modern',
-            animationIntensity: config.animationIntensity as AnimationIntensity,
-            quality: config.quality as StageVideoQuality,
-            fps: config.fps,
-            startOffsetSec: config.durationMode === 'custom' ? config.startOffsetSec : 0,
-            clipDurationSec: config.durationMode === 'custom' ? config.clipDurationSec : null,
-            mvUiFadeInSec: config.mvUiFadeInSec,
-            mvUiFadeOutSec: config.mvUiFadeOutSec,
+            mvRecord: effectiveConfig.includeMvInVideo ? mvRecord : null,
+            includeMvInVideo: Boolean(effectiveConfig.includeMvInVideo && mvRecord),
+            includeMvIntro: effectiveConfig.includeMvIntro,
+            includeMvMidBreaks: effectiveConfig.includeMvMidBreaks,
+            includeMvOutro: effectiveConfig.includeMvOutro,
+            showBilingual: effectiveConfig.showBilingual,
+            showWordSync: effectiveConfig.showWordSync,
+            fontPreset: (effectiveConfig.fontPreset as FontPresetId | undefined) || 'modern',
+            animationIntensity: effectiveConfig.animationIntensity as AnimationIntensity,
+            quality: effectiveConfig.quality as StageVideoQuality,
+            fps: effectiveConfig.fps,
+            startOffsetSec:
+              effectiveConfig.durationMode === 'custom' ? effectiveConfig.startOffsetSec : 0,
+            clipDurationSec:
+              effectiveConfig.durationMode === 'custom' ? effectiveConfig.clipDurationSec : null,
+            mvUiFadeInSec: effectiveConfig.mvUiFadeInSec,
+            mvUiFadeOutSec: effectiveConfig.mvUiFadeOutSec,
             previewCanvas: null,
             monitorMuted: true,
             checkpointTaskId: taskId,
@@ -1044,7 +1428,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
               const roundedPct = Math.max(0, Math.min(99, Math.round(info.percent)));
               latestPercent = roundedPct;
               const nowP = performance.now();
-              if (roundedPct !== lastUiPct && nowP - lastUiCommitPerf >= 320) {
+              if (roundedPct !== lastUiPct && (nowP - lastUiCommitPerf >= 320 || roundedPct >= 99)) {
                 lastUiCommitPerf = nowP;
                 lastUiPct = roundedPct;
                 let etaSec: number | null = null;
@@ -1086,6 +1470,18 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
               hasResumableCheckpoint: false,
             });
             return;
+          }
+
+          if (result.alignmentVerification) {
+            updateTask(
+              taskId,
+              {
+                status: 'running',
+                progress: 99,
+                stageLabel: result.alignmentVerification.summary,
+              },
+              `自动校验 MV 与音歌词对齐 · ${result.alignmentVerification.summary}`
+            );
           }
 
           const folderName = sanitizeFileName(
@@ -1234,22 +1630,35 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             manifestPaths,
             savedToLocalFolderName: savedFolderName,
             createdAt: Date.now(),
+            alignmentVerification: result.alignmentVerification,
           };
+
+          const alignTag = result.alignmentVerification
+            ? ` · ${result.alignmentVerification.summary}`
+            : '';
 
           finishTask(taskId, 'completed', {
             stageLabel: savedFolderName
-              ? `后台导出完成并已写入「${savedFolderName}」`
-              : `后台导出完成并已触发下载：${finalFileName}`,
+              ? `后台导出完成并已写入「${savedFolderName}」${
+                  result.alignmentVerification?.passed ? '（对齐校验通过）' : ''
+                }`
+              : `后台导出完成并已触发下载：${finalFileName}${
+                  result.alignmentVerification?.passed ? '（对齐校验通过）' : ''
+                }`,
             resultSummary: `${result.width}×${result.height} · ${result.fps} fps · ${formatTime(
               result.durationSec
-            )} · ${formatFileSize(finalBlob.size)}`,
+            )} · ${formatFileSize(finalBlob.size)}${alignTag}`,
             mvExportResult: resultMeta,
             hasResumableCheckpoint: false,
           });
           showToast(
             savedFolderName
-              ? `「${track.title}」导出完成并写入文件夹「${savedFolderName}」`
-              : `「${track.title}」MV 导出完成，已自动开始下载`
+              ? `「${track.title}」导出完成并写入「${savedFolderName}」${
+                  result.alignmentVerification?.passed ? '（MV 与音歌词对齐校验通过）' : ''
+                }`
+              : `「${track.title}」MV 导出完成，已自动开始下载${
+                  result.alignmentVerification?.passed ? '（MV 与音歌词对齐校验通过）' : ''
+                }`
           );
         } catch (err) {
           runnerHandle.mvController = undefined;
@@ -1308,14 +1717,29 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         mvExportDirHandlesRef.current.set(taskId, directoryHandle);
       }
 
+      let hydratedMv: TrackMvRecord | null = null;
+      if (config.includeMvInVideo) {
+        hydratedMv = await resolveHydratedMvRecord(track.id, config.mvId, mvRecord || null);
+        if (!hydratedMv || (!hydratedMv.videoBlob && !hydratedMv.externalUrl)) {
+          throw new Error(
+            '未能装载该曲目的完整 MV 视频资源，请重新关联 MV 文件后再导出。'
+          );
+        }
+      }
+
+      const effectiveConfig: MvExportTaskConfig = {
+        ...config,
+        mvId: hydratedMv ? hydratedMv.id : null,
+      };
+
       const segmentTags: string[] = [];
-      if (config.includeMvInVideo && mvRecord) {
-        if (config.includeMvIntro) segmentTags.push('前瞻');
-        if (config.includeMvMidBreaks) segmentTags.push('中段剧情');
-        if (config.includeMvOutro) segmentTags.push('尾声');
+      if (effectiveConfig.includeMvInVideo && hydratedMv) {
+        if (effectiveConfig.includeMvIntro) segmentTags.push('前瞻');
+        if (effectiveConfig.includeMvMidBreaks) segmentTags.push('中段剧情');
+        if (effectiveConfig.includeMvOutro) segmentTags.push('尾声');
       }
       const segmentText =
-        config.includeMvInVideo && mvRecord
+        effectiveConfig.includeMvInVideo && hydratedMv
           ? segmentTags.length > 0
             ? `含 MV（${segmentTags.join(' + ')}）`
             : '含 MV（仅主歌同步画面）'
@@ -1326,7 +1750,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         taskName: `导出合成 · ${track.title}`,
         category: 'mv_export',
         providerName: 'WebCodecs 离线合成引擎',
-        modelName: `${config.quality.toUpperCase()} · ${config.fps} fps`,
+        modelName: `${effectiveConfig.quality.toUpperCase()} · ${effectiveConfig.fps} fps`,
         sourceTrackId: track.id,
         sourceTrackTitle: track.title,
         sourceTrackArtist: track.artist,
@@ -1349,13 +1773,13 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         progress: 0,
         stageLabel: '已加入后台导出队列，切歌或切换页面均不会中断…',
         estimatedRemainingSec: null,
-        mvExportConfig: config,
+        mvExportConfig: effectiveConfig,
         hasResumableCheckpoint: false,
         stageLogs: [
           {
             timestamp: now,
             stage: '创建后台 MV 导出任务',
-            detail: `${config.quality.toUpperCase()} · ${config.fps} fps · ${segmentText}`,
+            detail: `${effectiveConfig.quality.toUpperCase()} · ${effectiveConfig.fps} fps · ${segmentText}`,
           },
         ],
         replayPayload: {
@@ -1366,7 +1790,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
 
       setTasks((prev) => [task, ...prev].slice(0, 200));
       await saveAiTask(task);
-      launchMvExportExecution(taskId, track, mvRecord || null, config, false);
+      launchMvExportExecution(taskId, track, hydratedMv, effectiveConfig, false);
       return taskId;
     },
     [launchMvExportExecution]
@@ -1495,22 +1919,91 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           return;
         }
         const targetTrackId = task.sourceTrackId || task.mvExportConfig.trackId;
-        const targetTrack = tracksRef.current.find((t) => t.id === targetTrackId);
+        const targetTrack =
+          tracksRef.current.find((t) => t.id === targetTrackId) ||
+          (await getTrackById(targetTrackId));
         if (!targetTrack) {
           showToast('曲库中已找不到该任务对应的原始歌曲，无法继续导出');
           return;
         }
-        updateTask(
+
+        const inspection = await inspectMvAndVerifyCheckpoint({
           taskId,
-          {
-            status: 'queued',
-            errorMessage: undefined,
-            stageLabel: '正在加入队列并从已保存断点继续导出…',
-          },
-          '从断点恢复后台导出'
-        );
-        launchMvExportExecution(taskId, targetTrack, null, task.mvExportConfig, true);
-        showToast(`已继续导出「${targetTrack.title}」`);
+          trackId: targetTrack.id,
+          rawConfig: task.mvExportConfig,
+          forceMvIfTrackHasOne: true,
+        });
+
+        if (
+          inspection.effectiveConfig.includeMvInVideo &&
+          (!inspection.hydratedMv ||
+            (!inspection.hydratedMv.videoBlob && !inspection.hydratedMv.externalUrl))
+        ) {
+          showToast('未能装载该曲目的 MV 视频文件，请先重新关联 MV 后再导出');
+          return;
+        }
+
+        const canContinueFromCheckpoint = Boolean(inspection.checkpoint);
+        if (canContinueFromCheckpoint) {
+          const cpPct = Math.min(
+            96,
+            Math.round(
+              (inspection.checkpoint!.meta.nextFrameIdx /
+                Math.max(1, inspection.checkpoint!.meta.totalFrames)) *
+                96
+            )
+          );
+          updateTask(
+            taskId,
+            {
+              status: 'queued',
+              progress: cpPct,
+              errorMessage: undefined,
+              mvExportConfig: inspection.effectiveConfig,
+              hasResumableCheckpoint: true,
+              stageLabel: inspection.effectiveConfig.includeMvInVideo
+                ? `已检测已载入 MV（${cpPct}%），正在加入队列继续下载…`
+                : `已检测断点完整（${cpPct}%），正在加入队列继续导出…`,
+            },
+            '检测已载入 MV，从断点继续下载'
+          );
+          launchMvExportExecution(
+            taskId,
+            targetTrack,
+            inspection.hydratedMv,
+            inspection.effectiveConfig,
+            true
+          );
+          showToast(`已确认 MV 断点完整，继续导出「${targetTrack.title}」`);
+        } else {
+          updateTask(
+            taskId,
+            {
+              status: 'queued',
+              progress: 0,
+              errorMessage: undefined,
+              mvExportConfig: inspection.effectiveConfig,
+              hasResumableCheckpoint: false,
+              estimatedRemainingSec: null,
+              stageLabel: inspection.hadStaleCheckpoint
+                ? `检测到旧断点未载入 MV（${inspection.reason}），已自动重置并重新从头下载…`
+                : '未检测到有效 MV 断点，正在重新从头开始下载（含 MV）…',
+            },
+            '未检测到已载入 MV 的有效断点，重新从头下载'
+          );
+          launchMvExportExecution(
+            taskId,
+            targetTrack,
+            inspection.hydratedMv,
+            inspection.effectiveConfig,
+            false
+          );
+          showToast(
+            inspection.hadStaleCheckpoint
+              ? `检测到「${targetTrack.title}」断点未载入 MV，已自动重新从头下载`
+              : `正在重新从头下载「${targetTrack.title}」（含 MV）`
+          );
+        }
         return;
       }
 
@@ -1568,12 +2061,29 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
 
       if (task.category === 'mv_export' && task.mvExportConfig) {
         const targetTrackId = task.sourceTrackId || task.mvExportConfig.trackId;
-        const targetTrack = tracksRef.current.find((t) => t.id === targetTrackId);
+        const targetTrack =
+          tracksRef.current.find((t) => t.id === targetTrackId) ||
+          (await getTrackById(targetTrackId));
         if (!targetTrack) {
           showToast('曲库中已找不到该任务对应的原始歌曲，无法重新导出');
           return;
         }
         await clearMvExportCheckpoint(taskId);
+        const hydratedMv = await resolveHydratedMvRecord(
+          targetTrack.id,
+          task.mvExportConfig.mvId
+        );
+        const hasStoredMv = Boolean(
+          hydratedMv && (hydratedMv.videoBlob || hydratedMv.externalUrl)
+        );
+        const effectiveConfig: MvExportTaskConfig = {
+          ...task.mvExportConfig,
+          includeMvInVideo: Boolean(task.mvExportConfig.includeMvInVideo || hasStoredMv),
+          mvId:
+            (task.mvExportConfig.includeMvInVideo || hasStoredMv) && hydratedMv
+              ? hydratedMv.id
+              : null,
+        };
         updateTask(
           taskId,
           {
@@ -1583,13 +2093,16 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             finishedAt: undefined,
             errorMessage: undefined,
             mvExportResult: undefined,
+            mvExportConfig: effectiveConfig,
             hasResumableCheckpoint: false,
             estimatedRemainingSec: null,
-            stageLabel: '正在从头重新开始后台 MV 导出…',
+            stageLabel: effectiveConfig.includeMvInVideo
+              ? '正在从头重新开始后台 MV 导出（强制装载 MV）…'
+              : '正在从头重新开始后台导出…',
           },
           '用户发起重新导出'
         );
-        launchMvExportExecution(taskId, targetTrack, null, task.mvExportConfig, false);
+        launchMvExportExecution(taskId, targetTrack, hydratedMv, effectiveConfig, false);
         return;
       }
 
@@ -1600,8 +2113,12 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           showToast('曲库中已找不到该任务关联的原始歌曲，无法重新分离');
           return;
         }
-        // Reset the existing task entry cleanly in place OR start a fresh run in place
-        const preflight = await checkStemSeparationPreflight(targetTrack);
+        const replayServiceId = task.replayPayload?.serviceId;
+        const replayAiProviderId = task.replayPayload?.aiProviderId;
+        const preflight = await checkStemSeparationPreflight(targetTrack, {
+          serviceIdOverride: replayServiceId,
+          aiProviderIdOverride: replayAiProviderId,
+        });
         if (!preflight.ok) {
           showToast(preflight.error || '音源分离前置检查未通过');
           return;
@@ -1616,6 +2133,10 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           effectiveMode,
           preflight.serviceKind
         );
+        const effectiveQuality: StemSeparationQuality =
+          task.replayPayload?.qualityPreset ||
+          preflight.qualityPreset ||
+          (preflight.serviceKind === 'custom-ai-hybrid' ? 'ultra-clean' : 'balanced');
 
         updateTask(
           taskId,
@@ -1635,27 +2156,25 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           '用户发起重试'
         );
 
-        if (resolvedBackend === 'remote-demucs-http') {
-          void launchRemoteDemucsExecution(taskId, targetTrack, preflight.serviceName);
-        } else if (resolvedBackend === 'local-worker') {
-          launchLocalWorkerStemExecution(
-            taskId,
-            targetTrack,
-            effectiveMode === 'auto'
-          );
-        } else {
-          void launchServerStemExecution(taskId, targetTrack);
-        }
+        void executeStemPipeline({
+          taskId,
+          track: targetTrack,
+          effectiveMode,
+          resolvedBackend,
+          serviceId: preflight.serviceId,
+          serviceName: preflight.serviceName,
+          serviceKind: preflight.serviceKind,
+          aiProviderId: replayAiProviderId ?? preflight.aiProviderId,
+          qualityPreset: effectiveQuality,
+        });
         return;
       }
 
       showToast('请在 AI 智能中心重新发起此指令');
     },
     [
-      launchLocalWorkerStemExecution,
+      executeStemPipeline,
       launchMvExportExecution,
-      launchRemoteDemucsExecution,
-      launchServerStemExecution,
       separationEngineMode,
       showToast,
       updateTask,
@@ -1700,6 +2219,37 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
     [removeTrackStems, updateTask]
   );
 
+  const deleteTaskMvExportResult = useCallback(
+    async (taskId: string): Promise<number> => {
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      const prevSize = task?.mvExportResult?.sizeBytes || 0;
+      const freedFromStorage = await deleteMvExportResultAndCheckpoints(taskId);
+      const freedBytes = Math.max(freedFromStorage, prevSize);
+      const freedLabel = freedBytes > 0 ? formatFileSize(freedBytes) : '本地缓存';
+
+      if (task) {
+        updateTask(
+          taskId,
+          {
+            hasResumableCheckpoint: false,
+            mvExportResult: task.mvExportResult
+              ? {
+                  ...task.mvExportResult,
+                  sizeBytes: 0,
+                  cacheDeletedAt: Date.now(),
+                }
+              : undefined,
+            resultSummary: `已删除已下载的 MV 成品，释放了 ${freedLabel} 本地存储与内存占用（曲库原曲保留）`,
+          },
+          '删除已下载 MV 成品并释放本地内存'
+        );
+      }
+      showToast(`已删除已下载的 MV，释放 ${freedLabel} 本地内存与存储`);
+      return freedBytes;
+    },
+    [showToast, updateTask]
+  );
+
   const clearCompletedOrAllTasks = useCallback(async () => {
     const keepActive = tasksRef.current.filter(
       (t) =>
@@ -1729,37 +2279,84 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
 
       for (const task of stored) {
         if (task.category === 'mv_export') {
-          if (task.status === 'running' || task.status === 'queued') {
-            const cpMeta = await getMvExportCheckpointMeta(task.id);
-            const hasCp = Boolean(cpMeta && cpMeta.nextFrameIdx > 0);
-            const preservedPct = hasCp && cpMeta
-              ? Math.max(
+          if (
+            task.status === 'running' ||
+            task.status === 'queued' ||
+            task.status === 'paused' ||
+            task.status === 'interrupted'
+          ) {
+            const targetTrackId = task.sourceTrackId || task.mvExportConfig?.trackId || '';
+            const rawCfg = task.mvExportConfig;
+            let hasValidCp = false;
+            let preservedPct = task.progress;
+            let invalidReason: string | null = null;
+            let nextCfg = rawCfg;
+
+            if (targetTrackId && rawCfg) {
+              const inspection = await inspectMvAndVerifyCheckpoint({
+                taskId: task.id,
+                trackId: targetTrackId,
+                rawConfig: rawCfg,
+                forceMvIfTrackHasOne: true,
+              });
+              nextCfg = inspection.effectiveConfig;
+              if (inspection.checkpoint) {
+                hasValidCp = true;
+                preservedPct = Math.max(
                   task.progress,
                   Math.min(
                     96,
-                    Math.round((cpMeta.nextFrameIdx / Math.max(1, cpMeta.totalFrames)) * 96)
+                    Math.round(
+                      (inspection.checkpoint.meta.nextFrameIdx /
+                        Math.max(1, inspection.checkpoint.meta.totalFrames)) *
+                        96
+                    )
                   )
-                )
-              : task.progress;
+                );
+              } else {
+                hasValidCp = false;
+                preservedPct = 0;
+                if (inspection.hadStaleCheckpoint) {
+                  invalidReason = inspection.reason;
+                }
+              }
+            } else {
+              await clearMvExportCheckpoint(task.id);
+              preservedPct = 0;
+            }
 
-            finishTask(task.id, 'interrupted', {
-              progress: preservedPct,
-              hasResumableCheckpoint: hasCp,
-              stageLabel: hasCp
-                ? `页面中断 · 已保留 ${preservedPct}% 编码断点，点击「继续」即可接着合成`
-                : '页面刷新或关闭导致导出中断（点击「继续」可立即恢复）',
-              errorMessage: hasCp
-                ? '页面意外刷新或关闭，但系统已自动保留编码断点缓存；点击「继续」即可从上次进度无缝续传，无需重头开始。'
-                : '页面刷新前尚未生成首个断点（每 6 秒自动保存），点击「继续」可立即继续导出。',
-            });
-            continue;
-          }
-
-          if (task.status === 'paused') {
-            const cpMeta = await getMvExportCheckpointMeta(task.id);
-            const hasCp = Boolean(cpMeta && cpMeta.nextFrameIdx > 0);
-            if (Boolean(task.hasResumableCheckpoint) !== hasCp) {
-              updateTask(task.id, { hasResumableCheckpoint: hasCp });
+            if (task.status === 'running' || task.status === 'queued') {
+              finishTask(task.id, 'interrupted', {
+                progress: hasValidCp ? preservedPct : 0,
+                mvExportConfig: nextCfg,
+                hasResumableCheckpoint: hasValidCp,
+                stageLabel: hasValidCp
+                  ? `页面中断 · 已检测已载入 MV（${preservedPct}%），点击「继续导出」即可接着下载`
+                  : invalidReason
+                  ? '页面中断 · 旧断点未载入完整 MV（已清理），点击「继续导出」将重新从头下载含 MV'
+                  : '页面刷新或关闭导致导出中断（点击「继续导出」将从头下载含 MV）',
+                errorMessage: hasValidCp
+                  ? '页面意外刷新或关闭，系统已校验本地断点确已载入 MV 视频流与编码头；点击「继续导出」即可无缝续传。'
+                  : invalidReason
+                  ? `检测到崩溃前保存的断点未完整载入 MV（${invalidReason}），系统已自动清除旧断点；点击「继续导出」将重新从头合成并保证包含 MV。`
+                  : '页面中断前尚未生成已校验含 MV 的断点，点击「继续导出」将立即从头重新合成（含 MV）。',
+              });
+            } else if (
+              Boolean(task.hasResumableCheckpoint) !== hasValidCp ||
+              (!hasValidCp && task.progress > 0 && invalidReason)
+            ) {
+              updateTask(task.id, {
+                progress: hasValidCp ? preservedPct : 0,
+                mvExportConfig: nextCfg,
+                hasResumableCheckpoint: hasValidCp,
+                ...(invalidReason
+                  ? {
+                      stageLabel:
+                        '检测到旧断点未载入完整 MV（已清理），点击「继续导出」将重新从头下载',
+                      errorMessage: `检测到保存的断点未完整载入 MV（${invalidReason}），已自动清理旧断点，点击「继续导出」将重新从头下载含 MV 视频。`,
+                    }
+                  : {}),
+              });
             }
           }
           continue;
@@ -1790,11 +2387,12 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
                 jobId: task.backendJobId,
                 trackId: task.sourceTrackId,
                 duration: task.sourceFileInfo?.durationSec || 0,
+                refineOptions: job.refineOptions,
               });
               await refreshStemMetas(task.sourceTrackId, false);
               finishTask(task.id, 'completed', {
                 stageLabel: '人声与伴奏分离完成（后台已完成并恢复结果）',
-                resultSummary: `已生成「${task.sourceTrackTitle || task.taskName}」的独立音轨`,
+                resultSummary: `已生成「${task.sourceTrackTitle || task.taskName}」的独立音轨 (${record.modelName})`,
                 stemMeta: {
                   trackId: task.sourceTrackId,
                   modelId: record.modelId,
@@ -1804,6 +2402,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
                   createdAt: record.createdAt,
                   vocalSizeBytes: record.vocalBlob.size,
                   instrumentalSizeBytes: record.instrumentalBlob.size,
+                  qualityPreset: record.qualityPreset,
+                  aiAdvisorSummary: record.aiAdvisorSummary,
                 },
               });
             } catch (err) {
@@ -1856,7 +2456,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             task.backendJobId,
             task.sourceTrackId,
             task.sourceTrackTitle || task.taskName,
-            task.sourceFileInfo?.durationSec || 0
+            task.sourceFileInfo?.durationSec || 0,
+            job.refineOptions
           );
         } else {
           // Browser-local worker or non-persisted fetch was interrupted by page reload
@@ -1977,6 +2578,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
     retryTask,
     deleteTaskRecord,
     deleteTaskStemResult,
+    deleteTaskMvExportResult,
     clearCompletedOrAllTasks,
     reloadTasksFromStorage,
   };

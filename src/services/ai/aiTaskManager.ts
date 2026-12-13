@@ -111,13 +111,15 @@ export function validateProviderForTask(
       error: '尚未选择或配置 AI 服务商，请先前往「API 服务管理」配置 API Key。',
     };
   }
-  if (!provider.enabled) {
+  const isBuiltin =
+    provider.isBuiltin || provider.id === '__builtin_gemini__';
+  if (!isBuiltin && !provider.enabled) {
     return {
       ok: false,
       error: `服务商「${provider.name}」当前未启用，请在 API 服务管理中开启。`,
     };
   }
-  if (!provider.hasKey && !provider.isBuiltin && provider.id !== '__builtin_gemini__') {
+  if (!isBuiltin && !provider.hasKey) {
     return {
       ok: false,
       error: `服务商「${provider.name}」尚未填写 API Key。`,

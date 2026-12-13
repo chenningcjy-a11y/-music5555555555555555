@@ -16,8 +16,10 @@ import {
   Minimize2,
   Play,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
+import { useConfirmDialog } from '../../context/ConfirmDialogContext';
 import { useMusic } from '../../context/MusicContext';
 import { useTaskCenter } from '../../context/TaskCenterContext';
 import { getAudioBlob, getTrackMvs } from '../../services/storage';
@@ -47,11 +49,13 @@ export const TrackPackageExportModal: React.FC<TrackPackageExportModalProps> = (
     setActivePage,
     showToast,
   } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
   const {
     enqueueMvExportTask,
     getLatestMvExportTaskForTrack,
     resumeTask,
     downloadMvExportResult,
+    deleteTaskMvExportResult,
     setSelectedTaskId,
   } = useTaskCenter();
 
@@ -87,9 +91,14 @@ export const TrackPackageExportModal: React.FC<TrackPackageExportModalProps> = (
       .then(([aBlob, mvs]) => {
         if (cancelled) return;
         setAudioBlob(aBlob || null);
-        const active = mvs.find((m) => m.isActive) || mvs[0] || null;
+        const active =
+          mvs.find((m) => m.isActive && ((m.videoBlob && m.videoBlob.size > 0) || m.externalUrl)) ||
+          mvs.find((m) => (m.videoBlob && m.videoBlob.size > 0) || m.externalUrl) ||
+          mvs.find((m) => m.isActive) ||
+          mvs[0] ||
+          null;
         setMvRecord(active);
-        const hasMv = Boolean(active);
+        const hasMv = Boolean(active && ((active.videoBlob && active.videoBlob.size > 0) || active.externalUrl));
         setIncludeMvInVideo(hasMv);
         setIncludeMvIntro(
           Boolean(active?.timeline?.introEnabled && active.timeline.introEndSec > 0.35)
@@ -192,6 +201,7 @@ export const TrackPackageExportModal: React.FC<TrackPackageExportModalProps> = (
         showBilingual: personalization.showBilingualLyrics,
         showWordSync: personalization.showWordSync,
         fontPreset: personalization.fontPreset,
+        liquidTypography: personalization.liquidTypography,
         animationIntensity: personalization.animationIntensity,
         mvUiFadeInSec: personalization.mvUiFadeInSec,
         mvUiFadeOutSec: personalization.mvUiFadeOutSec,
@@ -345,7 +355,11 @@ export const TrackPackageExportModal: React.FC<TrackPackageExportModalProps> = (
                       : existingMvTask.status === 'paused' ||
                         existingMvTask.status === 'interrupted'
                       ? `检测到上次未完成的导出任务（${existingMvTask.progress}%${
-                          existingMvTask.hasResumableCheckpoint ? ' · 已保留编码断点' : ''
+                          existingMvTask.hasResumableCheckpoint
+                            ? existingMvTask.mvExportConfig?.includeMvInVideo
+                              ? ' · 已校验含 MV 断点'
+                              : ' · 已保留编码断点'
+                            : ' · 将自动校验并重新从头下载含 MV'
                         }）`
                       : existingMvTask.status === 'completed'
                       ? `最近一次导出已完成（${existingMvTask.resultSummary || '成品已缓存'}）`
@@ -371,16 +385,47 @@ export const TrackPackageExportModal: React.FC<TrackPackageExportModalProps> = (
                   </button>
                 )}
 
-                {existingMvTask.status === 'completed' && (
-                  <button
-                    type="button"
-                    onClick={() => void downloadMvExportResult(existingMvTask.id)}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/35 text-xs font-medium text-emerald-50 flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>直接下载成品</span>
-                  </button>
-                )}
+                {existingMvTask.status === 'completed' &&
+                  existingMvTask.mvExportResult &&
+                  !existingMvTask.mvExportResult.cacheDeletedAt && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void downloadMvExportResult(existingMvTask.id)}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/35 text-xs font-medium text-emerald-50 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>直接下载成品</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const sizeLabel =
+                            existingMvTask.mvExportResult &&
+                            existingMvTask.mvExportResult.sizeBytes > 0
+                              ? formatFileSize(existingMvTask.mvExportResult.sizeBytes)
+                              : '本地缓存';
+                          const ok = await confirmDanger({
+                            title: '删除已下载的 MV 成品',
+                            message: `确定要删除「${track.title}」已下载的 MV 成品（${sizeLabel}）吗？`,
+                            detail:
+                              '删除后不再占用本地存储与内存；曲库原曲与关联的原始 MV 视频保留，需要时可重新导出。',
+                            confirmLabel: '确认删除并释放内存',
+                          });
+                          if (ok) await deleteTaskMvExportResult(existingMvTask.id);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/32 border border-rose-300/35 text-xs font-medium text-rose-100 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>
+                          删除已下载 MV
+                          {existingMvTask.mvExportResult.sizeBytes > 0
+                            ? ` (${formatFileSize(existingMvTask.mvExportResult.sizeBytes)})`
+                            : ''}
+                        </span>
+                      </button>
+                    </>
+                  )}
 
                 <button
                   type="button"
@@ -466,7 +511,7 @@ export const TrackPackageExportModal: React.FC<TrackPackageExportModalProps> = (
                         className="accent-rose-500 rounded w-4 h-4 cursor-pointer"
                       />
                       <span className="font-medium">
-                        融入关联 MV 画面（左侧固定封面与进度条，右侧无边框流动歌词）
+                        融入关联 MV 画面（左侧放大固定封面，右侧无边框流动歌词）
                       </span>
                     </label>
 
@@ -797,7 +842,7 @@ export const TrackPackageExportModal: React.FC<TrackPackageExportModalProps> = (
                 : audioBlob
                 ? `就绪 · 音频 ${formatFileSize(audioBlob.size)}${
                     mvRecord?.videoBlob ? ` · 含 MV ${formatFileSize(mvRecord.videoBlob.size)}` : ''
-                  }`
+                  } · 导出完成后将自动校验 MV 与音歌词对齐`
                 : '未检测到本地音频文件'}
             </span>
           </div>

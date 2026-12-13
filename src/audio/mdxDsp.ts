@@ -1,3 +1,5 @@
+import type { StemSeparationQuality, StemSeparationRefineOptions } from '../types/music';
+
 /**
  * MDX-Net STFT / iSTFT & WAV encoding utilities for Kim_Vocal_2.onnx.
  * Shared cleanly by both the browser (onnxruntime-web) and Node.js server (onnxruntime-node).
@@ -22,11 +24,11 @@ const N_FFT = MDX_MODEL_CONFIG.nFft; // 7680 = 15 * 512
 const N1 = 15;
 const N2 = 512;
 const LOG2_N2 = 9;
-const HALF_BINS = N_FFT / 2 + 1; // 3841
 
 // Precomputed tables initialized lazily once
 let tablesReady = false;
 let hannWindow: Float64Array;
+let cachedWinSqAcc: Float64Array;
 let bitRev512: Uint16Array;
 let tw512Cos: Float64Array;
 let tw512Sin: Float64Array;
@@ -35,6 +37,31 @@ let twCrossSin: Float64Array;
 let dft15Cos: Float64Array; // [k1 * 15 + n1]
 let dft15Sin: Float64Array;
 
+export interface MdxDspScratch {
+  inRe: Float64Array;
+  inIm: Float64Array;
+  outRe: Float64Array;
+  outIm: Float64Array;
+  scratchRe: Float64Array;
+  scratchIm: Float64Array;
+  padded: Float32Array;
+  overlapAcc: Float64Array;
+}
+
+export function createMdxScratchBuffers(): MdxDspScratch {
+  const paddedLen = MDX_MODEL_CONFIG.chunkSamples + 2 * MDX_MODEL_CONFIG.trimSamples;
+  return {
+    inRe: new Float64Array(N_FFT),
+    inIm: new Float64Array(N_FFT),
+    outRe: new Float64Array(N_FFT),
+    outIm: new Float64Array(N_FFT),
+    scratchRe: new Float64Array(N_FFT),
+    scratchIm: new Float64Array(N_FFT),
+    padded: new Float32Array(paddedLen),
+    overlapAcc: new Float64Array(paddedLen),
+  };
+}
+
 function ensureTables(): void {
   if (tablesReady) return;
 
@@ -42,6 +69,21 @@ function ensureTables(): void {
   hannWindow = new Float64Array(N_FFT);
   for (let i = 0; i < N_FFT; i++) {
     hannWindow[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / N_FFT));
+  }
+
+  // Static squared-window normalization denominator (identical across every chunk)
+  const { hopLength, framesPerChunk, chunkSamples, trimSamples } = MDX_MODEL_CONFIG;
+  const paddedLen = chunkSamples + 2 * trimSamples;
+  cachedWinSqAcc = new Float64Array(paddedLen);
+  for (let t = 0; t < framesPerChunk; t++) {
+    const start = t * hopLength;
+    for (let n = 0; n < N_FFT; n++) {
+      const w = hannWindow[n];
+      cachedWinSqAcc[start + n] += w * w;
+    }
+  }
+  for (let i = 0; i < paddedLen; i++) {
+    if (cachedWinSqAcc[i] < 1e-8) cachedWinSqAcc[i] = 1e-8;
   }
 
   // Bit-reversal permutation for 512-point radix-2 FFT
@@ -94,12 +136,6 @@ function ensureTables(): void {
 
 /**
  * Exact 7680-point Complex FFT via 15 x 512 Cooley-Tukey decomposition.
- * Note: output indexing follows Cooley-Tukey mapping:
- *   X[k1 + 15 * k2] -> index k = k1 + 15 * k2 (or standard k = k1 * 512 + k2).
- * Using n = n1 * 512 + n2, k = k1 + 15 * k2:
- *   Step 1: 512-point FFT along n2 for each n1 (15 rows)
- *   Step 2: Multiply by W_7680^(n1 * k2)
- *   Step 3: 15-point DFT along n1 for each k2 (512 columns) -> gives X[k1 * 512 + k2]
  */
 function fft7680(
   inRe: Float64Array,
@@ -110,12 +146,6 @@ function fft7680(
   scratchIm: Float64Array
 ): void {
   ensureTables();
-
-  // Step 1: 15 independent 512-point FFTs where n = n1 + 15 * n2
-  // Wait: let's map n = n1 * 512 + n2 -> k = k1 + 15 * k2:
-  // X[k1 + 15*k2] = sum_{n2=0..511} W_512^(n2*k2) * W_7680^(n2*k1) * [sum_{n1=0..14} x[n1*512+n2] * W_15^(n1*k1)]
-  // That means Step A = 15-point DFT along n1 (for each n2), Step B = multiply by W_7680^(n2*k1), Step C = 512-point FFT along n2 (for each k1)!
-  // And output lands at k = k1 + 15 * k2!
 
   // Step A: 15-point DFT over n1 for each n2 = 0..511
   for (let n2 = 0; n2 < N2; n2++) {
@@ -144,10 +174,6 @@ function fft7680(
   // Step C: 512-point Radix-2 FFT along n2 for each k1 = 0..14
   for (let k1 = 0; k1 < N1; k1++) {
     const base = k1 * N2;
-    // Bit-reversed copy into working slice of outRe/outIm? No, copy into scratch -> wait:
-    // Use scratchRe/Im as in-place buffer after permuting into temp 512 or directly permute into temp?
-    // Even simpler: copy bit-reversed row from scratch[base..] into outRe[base..] if stride=1, then scatter back to k1 + 15*k2!
-    // Wait: using temporary 512-length subarray inside outRe[0..511] isn't safe if we overwrite, so let's copy into outRe[base..base+511] in bit-reversed order, run in-place FFT on [base..base+511], then scatter!
     for (let i = 0; i < N2; i++) {
       const src = base + bitRev512[i];
       outRe[base + i] = scratchRe[src];
@@ -180,10 +206,8 @@ function fft7680(
   }
 
   // Transpose outRe/outIm from [k1 * 512 + k2] to flat [k1 + 15 * k2] via scratch
-  for (let i = 0; i < N_FFT; i++) {
-    scratchRe[i] = outRe[i];
-    scratchIm[i] = outIm[i];
-  }
+  scratchRe.set(outRe);
+  scratchIm.set(outIm);
   for (let k1 = 0; k1 < N1; k1++) {
     const srcBase = k1 * N2;
     for (let k2 = 0; k2 < N2; k2++) {
@@ -202,14 +226,13 @@ function ifft7680(
   scratchRe: Float64Array,
   scratchIm: Float64Array
 ): void {
-  // Conjugate input in-place into scratch-safe copy? We mutate inIm temporarily then restore or copy
   for (let i = 0; i < N_FFT; i++) {
     inIm[i] = -inIm[i];
   }
   fft7680(inRe, inIm, outRe, outIm, scratchRe, scratchIm);
   const invN = 1 / N_FFT;
   for (let i = 0; i < N_FFT; i++) {
-    inIm[i] = -inIm[i]; // restore caller buffer
+    inIm[i] = -inIm[i];
     outRe[i] *= invN;
     outIm[i] = -outIm[i] * invN;
   }
@@ -232,25 +255,23 @@ function reflectIndex(idx: number, len: number): number {
 export function stftChunkToTensor(
   left: Float32Array,
   right: Float32Array,
-  tensorOut: Float32Array
+  tensorOut: Float32Array,
+  scratch?: MdxDspScratch
 ): void {
   ensureTables();
   const { hopLength, dimF, framesPerChunk, chunkSamples, trimSamples } = MDX_MODEL_CONFIG;
   const paddedLen = chunkSamples + 2 * trimSamples; // 268,800
 
-  const inRe = new Float64Array(N_FFT);
-  const inIm = new Float64Array(N_FFT);
-  const outRe = new Float64Array(N_FFT);
-  const outIm = new Float64Array(N_FFT);
-  const scratchRe = new Float64Array(N_FFT);
-  const scratchIm = new Float64Array(N_FFT);
-
+  const buf = scratch || createMdxScratchBuffers();
+  const { inRe, inIm, outRe, outIm, scratchRe, scratchIm, padded } = buf;
   const planeSize = dimF * framesPerChunk;
 
   const processChannel = (signal: Float32Array, realPlaneOffset: number, imagPlaneOffset: number) => {
-    // Build center-reflect padded channel buffer
-    const padded = new Float32Array(paddedLen);
-    for (let i = 0; i < paddedLen; i++) {
+    for (let i = 0; i < trimSamples; i++) {
+      padded[i] = signal[reflectIndex(i - trimSamples, chunkSamples)];
+    }
+    padded.set(signal.subarray(0, chunkSamples), trimSamples);
+    for (let i = chunkSamples + trimSamples; i < paddedLen; i++) {
       padded[i] = signal[reflectIndex(i - trimSamples, chunkSamples)];
     }
 
@@ -282,31 +303,23 @@ export function tensorToIstftChunk(
   tensor: Float32Array,
   outLeft: Float32Array,
   outRight: Float32Array,
-  compensate = MDX_MODEL_CONFIG.compensate
+  compensate = MDX_MODEL_CONFIG.compensate,
+  scratch?: MdxDspScratch
 ): void {
   ensureTables();
   const { hopLength, dimF, framesPerChunk, chunkSamples, trimSamples } = MDX_MODEL_CONFIG;
-  const paddedLen = chunkSamples + 2 * trimSamples;
   const planeSize = dimF * framesPerChunk;
 
-  const specRe = new Float64Array(N_FFT);
-  const specIm = new Float64Array(N_FFT);
-  const timeRe = new Float64Array(N_FFT);
-  const timeIm = new Float64Array(N_FFT);
-  const scratchRe = new Float64Array(N_FFT);
-  const scratchIm = new Float64Array(N_FFT);
-
-  const overlapAcc = new Float64Array(paddedLen);
-  const winSqAcc = new Float64Array(paddedLen);
-
-  // Precompute window normalization sum once for all channels
-  for (let t = 0; t < framesPerChunk; t++) {
-    const start = t * hopLength;
-    for (let n = 0; n < N_FFT; n++) {
-      const w = hannWindow[n];
-      winSqAcc[start + n] += w * w;
-    }
-  }
+  const buf = scratch || createMdxScratchBuffers();
+  const {
+    inRe: specRe,
+    inIm: specIm,
+    outRe: timeRe,
+    outIm: timeIm,
+    scratchRe,
+    scratchIm,
+    overlapAcc,
+  } = buf;
 
   const reconstructChannel = (
     realPlaneOffset: number,
@@ -326,7 +339,6 @@ export function tensorToIstftChunk(
         specRe[f] = re;
         specIm[f] = im;
         if (f > 0 && f < N_FFT / 2) {
-          // Hermitian conjugate symmetry for real signal
           specRe[N_FFT - f] = re;
           specIm[N_FFT - f] = -im;
         }
@@ -342,8 +354,7 @@ export function tensorToIstftChunk(
 
     for (let i = 0; i < chunkSamples; i++) {
       const pIdx = i + trimSamples;
-      const denom = winSqAcc[pIdx] > 1e-8 ? winSqAcc[pIdx] : 1e-8;
-      dest[i] = (overlapAcc[pIdx] / denom) * compensate;
+      dest[i] = (overlapAcc[pIdx] / cachedWinSqAcc[pIdx]) * compensate;
     }
   };
 
@@ -352,10 +363,12 @@ export function tensorToIstftChunk(
 }
 
 /**
- * Helper to compute overlap-add chunk intervals across an arbitrary length stereo audio track.
- * Uses an overlap of 32,768 samples (~0.74s) with smooth cosine crossfade to eliminate chunk seam artifacts.
+ * Overlap-add chunk presets:
+ * - Standard (32,768 samples, ~0.74s) for balanced speed
+ * - High-precision (65,536 samples, ~1.48s) for ultra-clean seam blending
  */
 export const CHUNK_OVERLAP_SAMPLES = 32768;
+export const CHUNK_OVERLAP_HIGH = 65536;
 
 export interface ChunkPlanItem {
   index: number;
@@ -364,9 +377,16 @@ export interface ChunkPlanItem {
   validLen: number;
 }
 
-export function buildChunkPlan(totalSamples: number): ChunkPlanItem[] {
+export function buildChunkPlan(
+  totalSamples: number,
+  overlapSamples: number = CHUNK_OVERLAP_SAMPLES
+): ChunkPlanItem[] {
   const chunkLen = MDX_MODEL_CONFIG.chunkSamples;
-  const stride = chunkLen - CHUNK_OVERLAP_SAMPLES;
+  const safeOverlap = Math.max(
+    MDX_MODEL_CONFIG.trimSamples * 2 + 1024,
+    Math.min(chunkLen - 16384, Math.round(overlapSamples))
+  );
+  const stride = chunkLen - safeOverlap;
   const plan: ChunkPlanItem[] = [];
   if (totalSamples <= 0) return plan;
 
@@ -397,10 +417,14 @@ export function accumulateChunk(
   chunkR: Float32Array,
   accL: Float32Array,
   accR: Float32Array,
-  weightAcc: Float32Array
+  weightAcc: Float32Array,
+  overlapSamples: number = CHUNK_OVERLAP_SAMPLES
 ): void {
-  const margin = MDX_MODEL_CONFIG.trimSamples; // ignore outer edge boundary where reflect padding tapers (except very start/end of track)
-  const overlap = CHUNK_OVERLAP_SAMPLES;
+  const margin = MDX_MODEL_CONFIG.trimSamples;
+  const overlap = Math.max(
+    margin * 2 + 1024,
+    Math.min(MDX_MODEL_CONFIG.chunkSamples - 16384, Math.round(overlapSamples))
+  );
   const len = item.validLen;
 
   for (let i = 0; i < len; i++) {
@@ -432,15 +456,131 @@ export function accumulateChunk(
   }
 }
 
+export function getPresetRefineDefaults(
+  preset: StemSeparationQuality = 'balanced'
+): Required<
+  Pick<
+    StemSeparationRefineOptions,
+    | 'qualityPreset'
+    | 'subBassCutoffHz'
+    | 'bleedSuppression'
+    | 'centerVocalFocus'
+    | 'deEsserStrength'
+    | 'reverbTailKeep'
+    | 'overlapSamples'
+  >
+> {
+  if (preset === 'ultra-clean') {
+    return {
+      qualityPreset: 'ultra-clean',
+      subBassCutoffHz: 88,
+      bleedSuppression: 0.52,
+      centerVocalFocus: 0.28,
+      deEsserStrength: 0.22,
+      reverbTailKeep: 0.65,
+      overlapSamples: CHUNK_OVERLAP_HIGH,
+    };
+  }
+  if (preset === 'preserve-harmony') {
+    return {
+      qualityPreset: 'preserve-harmony',
+      subBassCutoffHz: 62,
+      bleedSuppression: 0.14,
+      centerVocalFocus: 0.02,
+      deEsserStrength: 0.06,
+      reverbTailKeep: 0.94,
+      overlapSamples: CHUNK_OVERLAP_HIGH,
+    };
+  }
+  return {
+    qualityPreset: 'balanced',
+    subBassCutoffHz: 78,
+    bleedSuppression: 0.28,
+    centerVocalFocus: 0.12,
+    deEsserStrength: 0.1,
+    reverbTailKeep: 0.82,
+    overlapSamples: CHUNK_OVERLAP_SAMPLES,
+  };
+}
+
+function clampNum(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+function softLimitSample(x: number): number {
+  const absX = x < 0 ? -x : x;
+  if (absX <= 0.985) return x;
+  const excess = (absX - 0.985) / 0.05;
+  const compressed = 0.985 + 0.0145 * Math.tanh(excess);
+  return x < 0 ? -compressed : compressed;
+}
+
 /**
- * Finalizes separated Vocal and derives Instrumental = Mix - Vocal cleanly.
+ * Zero-phase forward-backward 2nd-order Butterworth high-pass filter.
+ * Removes sub-bass kick/bass bleed from isolated vocal track without phase shift,
+ * allowing removed energy to return cleanly to the instrumental stem.
+ */
+function applyZeroPhaseHighPassInPlace(
+  channel: Float32Array,
+  cutoffHz: number,
+  sampleRate: number
+): void {
+  const len = channel.length;
+  if (len < 16 || cutoffHz <= 0) return;
+
+  const w0 = (2 * Math.PI * clampNum(cutoffHz, 35, 180)) / sampleRate;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const alpha = sinW0 / Math.SQRT2;
+  const a0 = 1 + alpha;
+  const b0 = (1 + cosW0) / 2 / a0;
+  const b1 = -(1 + cosW0) / a0;
+  const b2 = b0;
+  const a1 = (-2 * cosW0) / a0;
+  const a2 = (1 - alpha) / a0;
+
+  // Forward pass
+  let x1 = 0;
+  let x2 = 0;
+  let y1 = 0;
+  let y2 = 0;
+  for (let i = 0; i < len; i++) {
+    const x0 = channel[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = y0;
+    channel[i] = y0;
+  }
+
+  // Backward pass
+  x1 = 0;
+  x2 = 0;
+  y1 = 0;
+  y2 = 0;
+  for (let i = len - 1; i >= 0; i--) {
+    const x0 = channel[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = y0;
+    channel[i] = y0;
+  }
+}
+
+/**
+ * Finalizes separated Vocal with optional energy-conserving spectral/Mid-Side bleed cleanup
+ * and derives Instrumental = Mix - Vocal with peak-preserving soft limiting.
  */
 export function finalizeStems(
   mixL: Float32Array,
   mixR: Float32Array,
   vocalAccL: Float32Array,
   vocalAccR: Float32Array,
-  weightAcc: Float32Array
+  weightAcc: Float32Array,
+  refineOptions?: StemSeparationRefineOptions
 ): {
   vocalL: Float32Array;
   vocalR: Float32Array;
@@ -453,14 +593,171 @@ export function finalizeStems(
   const instL = new Float32Array(len);
   const instR = new Float32Array(len);
 
+  const defaults = getPresetRefineDefaults(refineOptions?.qualityPreset || 'balanced');
+  const subBassCutoffHz = clampNum(
+    refineOptions?.subBassCutoffHz ?? defaults.subBassCutoffHz,
+    0,
+    160
+  );
+  const bleedSuppression = clampNum(
+    refineOptions?.bleedSuppression ?? defaults.bleedSuppression,
+    0,
+    0.85
+  );
+  const centerVocalFocus = clampNum(
+    refineOptions?.centerVocalFocus ?? defaults.centerVocalFocus,
+    0,
+    0.65
+  );
+  const deEsserStrength = clampNum(
+    refineOptions?.deEsserStrength ?? defaults.deEsserStrength,
+    0,
+    0.7
+  );
+  const reverbTailKeep = clampNum(
+    refineOptions?.reverbTailKeep ?? defaults.reverbTailKeep,
+    0.1,
+    1.0
+  );
+
+  // 1. Normalize accumulated vocal chunks + remove DC bias
+  let dcSumL = 0;
+  let dcSumR = 0;
   for (let i = 0; i < len; i++) {
-    const w = weightAcc[i] > 1e-6 ? weightAcc[i] : 1;
-    const vl = Math.max(-1, Math.min(1, vocalAccL[i] / w));
-    const vr = Math.max(-1, Math.min(1, vocalAccR[i] / w));
+    const w = weightAcc[i];
+    if (w > 1e-6) {
+      const vl = vocalAccL[i] / w;
+      const vr = vocalAccR[i] / w;
+      vocalL[i] = vl;
+      vocalR[i] = vr;
+      dcSumL += vl;
+      dcSumR += vr;
+    }
+  }
+  if (len > 0) {
+    const meanL = dcSumL / len;
+    const meanR = dcSumR / len;
+    if (Math.abs(meanL) > 1e-5 || Math.abs(meanR) > 1e-5) {
+      for (let i = 0; i < len; i++) {
+        vocalL[i] -= meanL;
+        vocalR[i] -= meanR;
+      }
+    }
+  }
+
+  // 2. Zero-phase sub-bass cleanup (restores kick/bass punch to instrumental stem)
+  if (subBassCutoffHz >= 35) {
+    applyZeroPhaseHighPassInPlace(vocalL, subBassCutoffHz, MDX_MODEL_CONFIG.sampleRate);
+    applyZeroPhaseHighPassInPlace(vocalR, subBassCutoffHz, MDX_MODEL_CONFIG.sampleRate);
+  }
+
+  // 3. Smooth 10ms-hop RMS block-wise bleed suppression & Mid/Side focus (energy-conserving)
+  if (len > 882 && (bleedSuppression > 0.01 || centerVocalFocus > 0.01 || deEsserStrength > 0.01)) {
+    const hop = 441; // 10ms at 44.1kHz
+    const win = 882; // 20ms window
+    const numHops = Math.ceil(len / hop) + 1;
+    const bleedGains = new Float32Array(numHops);
+    const sideGains = new Float32Array(numHops);
+    const airGains = new Float32Array(numHops);
+
+    let smoothBleed = 1.0;
+    let smoothSide = 1.0;
+    let smoothAir = 1.0;
+    const releaseAlpha = 0.1 + 0.28 * (1 - reverbTailKeep);
+
+    for (let h = 0; h < numHops; h++) {
+      const start = Math.min(len - 1, h * hop);
+      const end = Math.min(len, start + win);
+      const count = Math.max(1, end - start);
+
+      let vSum = 0;
+      let mSum = 0;
+      let midSum = 0;
+      let sideSum = 0;
+
+      for (let i = start; i < end; i++) {
+        const vl = vocalL[i];
+        const vr = vocalR[i];
+        const ml = mixL[i];
+        const mr = mixR[i];
+        vSum += 0.5 * (vl * vl + vr * vr);
+        mSum += 0.5 * (ml * ml + mr * mr);
+        const mid = 0.5 * (vl + vr);
+        const side = 0.5 * (vl - vr);
+        midSum += mid * mid;
+        sideSum += side * side;
+      }
+
+      const vRms = Math.sqrt(vSum / count);
+      const mRms = Math.sqrt(mSum / count);
+      const midRms = Math.sqrt(midSum / count);
+      const sideRms = Math.sqrt(sideSum / count);
+
+      const vocalToMix = vRms / (mRms + 1e-6);
+      const voicePresence = clampNum(
+        clampNum((vRms - 0.0035) / 0.022, 0, 1) * 0.55 +
+          clampNum((vocalToMix - 0.06) / 0.16, 0, 1) * 0.45,
+        0,
+        1
+      );
+
+      const targetBleed = 1 - bleedSuppression * (1 - voicePresence);
+      const bleedAlpha = targetBleed > smoothBleed ? 0.65 : releaseAlpha;
+      smoothBleed += (targetBleed - smoothBleed) * bleedAlpha;
+      bleedGains[h] = smoothBleed;
+
+      const sideRatio = sideRms / (midRms + 1e-6);
+      const wideBleedIndicator = clampNum((sideRatio - 0.58) / 0.8, 0, 1);
+      const targetSide =
+        1 - centerVocalFocus * wideBleedIndicator * (0.35 + 0.65 * (1 - voicePresence));
+      smoothSide += (targetSide - smoothSide) * 0.35;
+      sideGains[h] = smoothSide;
+
+      const targetAir = 1 - deEsserStrength * (1 - voicePresence);
+      smoothAir += (targetAir - smoothAir) * 0.4;
+      airGains[h] = smoothAir;
+    }
+
+    // 1-pole low-pass tracker (~7.5 kHz) for isolating high-frequency hi-hat/air bleed during non-singing passages
+    const lpAlpha = 0.58;
+    let lpL = 0;
+    let lpR = 0;
+
+    for (let i = 0; i < len; i++) {
+      const hopF = i / hop;
+      const h0 = Math.min(numHops - 1, hopF | 0);
+      const h1 = Math.min(numHops - 1, h0 + 1);
+      const frac = hopF - h0;
+
+      const gBleed = bleedGains[h0] + (bleedGains[h1] - bleedGains[h0]) * frac;
+      const gSide = sideGains[h0] + (sideGains[h1] - sideGains[h0]) * frac;
+      const gAir = airGains[h0] + (airGains[h1] - airGains[h0]) * frac;
+
+      let vl = vocalL[i];
+      let vr = vocalR[i];
+
+      if (gAir < 0.995) {
+        lpL += lpAlpha * (vl - lpL);
+        lpR += lpAlpha * (vr - lpR);
+        vl = lpL + (vl - lpL) * gAir;
+        vr = lpR + (vr - lpR) * gAir;
+      }
+
+      const mid = 0.5 * (vl + vr) * gBleed;
+      const side = 0.5 * (vl - vr) * gBleed * gSide;
+      vocalL[i] = mid + side;
+      vocalR[i] = mid - side;
+    }
+  }
+
+  // 4. Energy-conserving subtraction (Inst = Mix - Vocal) + peak-preserving soft limiter
+  for (let i = 0; i < len; i++) {
+    const vl = softLimitSample(vocalL[i]);
+    const vr = softLimitSample(vocalR[i]);
     vocalL[i] = vl;
     vocalR[i] = vr;
-    instL[i] = Math.max(-1, Math.min(1, mixL[i] - vl));
-    instR[i] = Math.max(-1, Math.min(1, mixR[i] - vr));
+    instL[i] = softLimitSample(mixL[i] - vl);
+    instR[i] = softLimitSample(mixR[i] - vr);
   }
 
   return { vocalL, vocalR, instL, instR };
@@ -510,3 +807,4 @@ export function encodeStereoWav(
 
   return new Uint8Array(buf);
 }
+

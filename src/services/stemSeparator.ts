@@ -2,6 +2,7 @@ import * as ort from 'onnxruntime-web';
 import {
   accumulateChunk,
   buildChunkPlan,
+  createMdxScratchBuffers,
   encodeStereoWav,
   finalizeStems,
   MDX_MODEL_CONFIG,
@@ -243,6 +244,7 @@ async function separateLocallyInBrowser(
   const tensorData = new Float32Array(
     1 * 4 * MDX_MODEL_CONFIG.dimF * MDX_MODEL_CONFIG.framesPerChunk
   );
+  const dspScratch = createMdxScratchBuffers();
 
   for (let idx = 0; idx < totalChunks; idx++) {
     throwIfAborted(signal);
@@ -266,7 +268,7 @@ async function separateLocallyInBrowser(
     chunkInL.set(mixL.subarray(item.start, item.end), 0);
     chunkInR.set(mixR.subarray(item.start, item.end), 0);
 
-    stftChunkToTensor(chunkInL, chunkInR, tensorData);
+    stftChunkToTensor(chunkInL, chunkInR, tensorData, dspScratch);
     const inputTensor = new ort.Tensor('float32', tensorData, [
       1,
       4,
@@ -278,7 +280,13 @@ async function separateLocallyInBrowser(
     throwIfAborted(signal);
 
     const outTensor = outputMap.output.data as Float32Array;
-    tensorToIstftChunk(outTensor, chunkOutL, chunkOutR, MDX_MODEL_CONFIG.compensate);
+    tensorToIstftChunk(
+      outTensor,
+      chunkOutL,
+      chunkOutR,
+      MDX_MODEL_CONFIG.compensate,
+      dspScratch
+    );
     accumulateChunk(item, totalChunks, chunkOutL, chunkOutR, accL, accR, weightAcc);
   }
 

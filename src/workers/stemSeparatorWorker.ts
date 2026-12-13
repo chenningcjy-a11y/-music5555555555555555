@@ -2,12 +2,16 @@ import * as ort from 'onnxruntime-web';
 import {
   accumulateChunk,
   buildChunkPlan,
+  CHUNK_OVERLAP_SAMPLES,
+  createMdxScratchBuffers,
   encodeStereoWav,
   finalizeStems,
+  getPresetRefineDefaults,
   MDX_MODEL_CONFIG,
   stftChunkToTensor,
   tensorToIstftChunk,
 } from '../audio/mdxDsp';
+import type { StemSeparationRefineOptions } from '../types/music';
 import { getCachedModelBytes, saveCachedModelBytes } from '../services/storage';
 
 export type WorkerInMessage =
@@ -18,6 +22,7 @@ export type WorkerInMessage =
       leftBuffer: ArrayBuffer;
       rightBuffer: ArrayBuffer;
       duration: number;
+      refineOptions?: StemSeparationRefineOptions;
     }
   | { type: 'pause' }
   | { type: 'resume' }
@@ -228,7 +233,7 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
 
   isPaused = false;
   isCancelled = false;
-  const { taskId, trackId, leftBuffer, rightBuffer, duration } = msg;
+  const { taskId, trackId, leftBuffer, rightBuffer, duration, refineOptions } = msg;
 
   try {
     const mixL = new Float32Array(leftBuffer);
@@ -240,8 +245,14 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
         ? '本地 Web Worker · WebGPU'
         : '本地 Web Worker · WASM';
 
+    const presetDefaults = getPresetRefineDefaults(
+      refineOptions?.qualityPreset || 'balanced'
+    );
+    const overlapSamples =
+      refineOptions?.overlapSamples ?? presetDefaults.overlapSamples ?? CHUNK_OVERLAP_SAMPLES;
+
     const totalSamples = mixL.length;
-    const plan = buildChunkPlan(totalSamples);
+    const plan = buildChunkPlan(totalSamples, overlapSamples);
     const totalChunks = plan.length;
 
     const accL = new Float32Array(totalSamples);
@@ -256,6 +267,7 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
     const tensorData = new Float32Array(
       1 * 4 * MDX_MODEL_CONFIG.dimF * MDX_MODEL_CONFIG.framesPerChunk
     );
+    const dspScratch = createMdxScratchBuffers();
 
     let elapsedMsSum = 0;
     let completedChunks = 0;
@@ -323,7 +335,7 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
       chunkInL.set(mixL.subarray(item.start, item.end), 0);
       chunkInR.set(mixR.subarray(item.start, item.end), 0);
 
-      stftChunkToTensor(chunkInL, chunkInR, tensorData);
+      stftChunkToTensor(chunkInL, chunkInR, tensorData, dspScratch);
       const inputTensor = new ort.Tensor('float32', tensorData, [
         1,
         4,
@@ -337,8 +349,23 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
       }
 
       const outTensor = outputMap.output.data as Float32Array;
-      tensorToIstftChunk(outTensor, chunkOutL, chunkOutR, MDX_MODEL_CONFIG.compensate);
-      accumulateChunk(item, totalChunks, chunkOutL, chunkOutR, accL, accR, weightAcc);
+      tensorToIstftChunk(
+        outTensor,
+        chunkOutL,
+        chunkOutR,
+        MDX_MODEL_CONFIG.compensate,
+        dspScratch
+      );
+      accumulateChunk(
+        item,
+        totalChunks,
+        chunkOutL,
+        chunkOutR,
+        accL,
+        accR,
+        weightAcc,
+        overlapSamples
+      );
 
       elapsedMsSum += Math.max(1, performance.now() - t0);
       completedChunks++;
@@ -349,8 +376,10 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
       taskId,
       status: 'encoding',
       progress: 94,
-      stageLabel: '正在封装人声与伴奏独立 WAV 音轨',
-      detailLabel: '44.1kHz / 16-bit 立体声双轨输出',
+      stageLabel: '正在应用频谱精修并封装人声/伴奏 WAV 音轨',
+      detailLabel: refineOptions?.aiAdvisorSummary
+        ? `AI 协同策略：${refineOptions.aiAdvisorSummary.slice(0, 48)}`
+        : '44.1kHz / 16-bit 立体声双轨输出',
       stepLabel: `${totalChunks}/${totalChunks}`,
       currentChunk: totalChunks,
       totalChunks,
@@ -363,7 +392,8 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
       mixR,
       accL,
       accR,
-      weightAcc
+      weightAcc,
+      refineOptions
     );
     const vocalWav = encodeStereoWav(vocalL, vocalR, MDX_MODEL_CONFIG.sampleRate);
     const instWav = encodeStereoWav(instL, instR, MDX_MODEL_CONFIG.sampleRate);

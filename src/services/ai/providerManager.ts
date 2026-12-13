@@ -1,6 +1,7 @@
 import {
   AiProviderConfig,
   AiProviderKind,
+  AiVaultBackupPackage,
   DiscoveredModel,
   ModelCapabilities,
   StemServiceConfig,
@@ -29,7 +30,8 @@ export function inferClientModelCapabilities(
         m.includes('gemini-2.5') ||
         m.includes('transcribe'),
       stemSeparation: false,
-      note: '支持文本推理与音频理解，音轨分离需使用独立音源分离服务',
+      stemSeparationAssist: isTextOrMultimodal || isEnsemble,
+      note: '支持多模态听音与 AI 声学协同分离策略规划（配合内置 MDX-Net 执行精细分离）',
     };
   }
   if (kind === 'deepseek') {
@@ -39,7 +41,8 @@ export function inferClientModelCapabilities(
       dspPlanning: true,
       audioInputAnalysis: false,
       stemSeparation: false,
-      note: '纯文本模型（支持歌词、调音建议与任务规划；不支持音频信号识别与音轨分离）',
+      stemSeparationAssist: true,
+      note: '支持作为 AI 声学协同分离顾问，结合频谱统计与曲风特征动态优化 MDX-Net 去串音与低频截止参数',
     };
   }
   if (kind === 'openai' || kind === 'openai-compatible') {
@@ -50,9 +53,10 @@ export function inferClientModelCapabilities(
       dspPlanning: true,
       audioInputAnalysis: supportsAudio,
       stemSeparation: false,
+      stemSeparationAssist: true,
       note: supportsAudio
-        ? '支持文本与音频输入分析；不支持音轨分离'
-        : '纯文本模型（不支持原始音频信号听辨与音轨分离）',
+        ? '支持文本/音频理解与 AI 声学协同分离策略规划'
+        : '支持 AI 声学协同分离策略规划（结合频谱特征优化分离精细度）',
     };
   }
   return {
@@ -61,7 +65,8 @@ export function inferClientModelCapabilities(
     dspPlanning: true,
     audioInputAnalysis: false,
     stemSeparation: false,
-    note: '自定义接口（默认文本推理；音轨分离请配置独立分离服务）',
+    stemSeparationAssist: true,
+    note: '支持 AI 声学协同分离策略规划；如需第三方波形分离节点，可在下方配置自定义 HTTP 分离服务',
   };
 }
 
@@ -96,13 +101,67 @@ async function parseApiJson<T>(res: Response, fallbackError: string): Promise<T>
 
 export async function fetchProviders(): Promise<{
   defaultProviderId: string | null;
+  builtinPreferredModel?: string;
   providers: AiProviderConfig[];
   builtinGeminiAvailable?: boolean;
   builtinGeminiModels?: string[];
+  builtinGeminiReason?: string | null;
   securityMode: string;
 }> {
   const res = await fetch('/api/ai/providers', { headers: { Accept: 'application/json' } });
   return parseApiJson(res, '加载 AI 服务配置失败');
+}
+
+export async function saveBuiltinPreferredModel(model: string): Promise<string> {
+  const res = await fetch('/api/ai/builtin-model', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ model }),
+  });
+  const json = await parseApiJson<{ ok: boolean; builtinPreferredModel: string }>(
+    res,
+    '保存内置模型选择失败'
+  );
+  return json.builtinPreferredModel;
+}
+
+export async function exportAiVaultPackage(
+  passphrase?: string
+): Promise<AiVaultBackupPackage> {
+  const res = await fetch('/api/ai/vault-export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(
+      passphrase && passphrase.trim() ? { passphrase: passphrase.trim() } : {}
+    ),
+  });
+  return parseApiJson(res, '打包导出 AI 智能中心数据失败');
+}
+
+export async function importAiVaultPackage(params: {
+  pkg: Partial<AiVaultBackupPackage>;
+  passphrase?: string;
+  mode?: 'merge' | 'replace';
+}): Promise<{
+  ok: boolean;
+  providersSynced: number;
+  stemServicesSynced: number;
+  keysRestored: number;
+  encryptedKeysSkipped: boolean;
+  builtinPreferredModel: string;
+  defaultProviderId: string | null;
+  activeStemServiceId: string | null;
+}> {
+  const res = await fetch('/api/ai/vault-import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      package: params.pkg,
+      passphrase: params.passphrase?.trim() || undefined,
+      mode: params.mode || 'merge',
+    }),
+  });
+  return parseApiJson(res, '导入还原 AI 智能中心数据失败');
 }
 
 export async function saveProvider(payload: {
@@ -156,7 +215,10 @@ export async function setDefaultProviderById(id: string): Promise<void> {
   }
 }
 
-export async function testProviderApi(id: string): Promise<{
+export async function testProviderApi(
+  id: string,
+  model?: string
+): Promise<{
   ok: boolean;
   latencyMs: number;
   error?: string;
@@ -165,7 +227,11 @@ export async function testProviderApi(id: string): Promise<{
 }> {
   const res = await fetch(`/api/ai/providers/${encodeURIComponent(id)}/test`, {
     method: 'POST',
-    headers: { Accept: 'application/json' },
+    headers: {
+      Accept: 'application/json',
+      ...(model ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(model ? { body: JSON.stringify({ model }) } : {}),
   });
   return parseApiJson(res, '测试服务连通性失败');
 }
@@ -197,6 +263,14 @@ export async function saveStemService(payload: {
   kind: StemServiceKind;
   baseUrl: string;
   endpointPath: string;
+  aiProviderId?: string;
+  qualityPreset?: 'balanced' | 'ultra-clean' | 'preserve-harmony';
+  requestFormat?: 'multipart' | 'json-base64';
+  fileFieldName?: string;
+  authHeaderName?: string;
+  authPrefix?: string;
+  customHeadersJson?: string;
+  extraParamsJson?: string;
   apiKey?: string;
   clearKey?: boolean;
   enabled?: boolean;

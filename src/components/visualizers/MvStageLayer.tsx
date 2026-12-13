@@ -3,6 +3,7 @@ import { audioEngine, LuminaAudioEngine } from '../../audio/AudioEngine';
 
 interface MvStageLayerProps {
   src: string | null;
+  mvId?: string;
   isPlaying: boolean;
   targetTime: number;
   playbackRate?: number;
@@ -14,6 +15,7 @@ interface MvStageLayerProps {
   opacityPct?: number;
   isTheaterClarity?: boolean;
   fullViewport?: boolean;
+  audioOnly?: boolean;
   className?: string;
   onVideoEnded?: () => void;
   onAudioUnlockNeeded?: (needed: boolean) => void;
@@ -21,6 +23,7 @@ interface MvStageLayerProps {
 
 export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
   src,
+  mvId,
   isPlaying,
   targetTime,
   playbackRate = 1,
@@ -29,6 +32,7 @@ export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
   volume = 0.85,
   dspEngine = audioEngine,
   fullViewport = false,
+  audioOnly = false,
   className = '',
   onVideoEnded,
   onAudioUnlockNeeded,
@@ -38,7 +42,29 @@ export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
   const unlockBlockedRef = useRef(false);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+  const targetTimeRef = useRef(targetTime);
+  targetTimeRef.current = targetTime;
   const pendingPlayRef = useRef<Promise<void> | null>(null);
+  const lastHardSeekAtRef = useRef<number>(0);
+  const isNudgingRef = useRef<boolean>(false);
+  const [isFrameReady, setIsFrameReady] = React.useState(false);
+
+  const revealIfAligned = (video: HTMLVideoElement) => {
+    const desired = targetTimeRef.current;
+    if (
+      !video.seeking &&
+      (!Number.isFinite(desired) ||
+        Math.abs((video.currentTime || 0) - desired) < 0.75)
+    ) {
+      setIsFrameReady(true);
+    }
+  };
+
+  useEffect(() => {
+    setIsFrameReady(false);
+    lastHardSeekAtRef.current = 0;
+    isNudgingRef.current = false;
+  }, [src]);
 
   const safePlayVideo = (video: HTMLVideoElement) => {
     if (pendingPlayRef.current || !video.paused) return;
@@ -153,7 +179,7 @@ export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
     };
   }, [dspEngine, muted, onAudioUnlockNeeded]);
 
-  // Sync play/pause, tight phase-locked playback rate micro-nudges, and hard seek drift correction
+  // Sync play/pause, smooth hysteresis playbackRate micro-nudges, and cooldown-guarded hard seek
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !src) return;
@@ -168,6 +194,7 @@ export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
       const absDiff = Math.abs(diff);
 
       if (!isPlaying) {
+        isNudgingRef.current = false;
         if (absDiff > 0.08) {
           try {
             video.currentTime = targetTime;
@@ -178,24 +205,37 @@ export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
         if (Math.abs(video.playbackRate - baseRate) > 0.005) {
           video.playbackRate = baseRate;
         }
-      } else if (absDiff > 0.25) {
-        try {
-          video.currentTime = targetTime;
-        } catch {
-          // Ignore seek before metadata is loaded
+      } else if (absDiff > 0.75 || (targetTime <= 0.25 && absDiff > 0.35)) {
+        const now = performance.now();
+        const isUrgentStartReset = targetTime <= 0.25 && (video.currentTime || 0) > 0.35;
+        if (isUrgentStartReset || now - lastHardSeekAtRef.current >= 900) {
+          lastHardSeekAtRef.current = now;
+          isNudgingRef.current = false;
+          if (isUrgentStartReset && !audioOnly) {
+            setIsFrameReady(false);
+          }
+          try {
+            video.currentTime = targetTime;
+          } catch {
+            // Ignore seek before metadata is loaded
+          }
         }
         if (Math.abs(video.playbackRate - baseRate) > 0.005) {
           video.playbackRate = baseRate;
         }
-      } else if (absDiff > 0.02) {
-        // Gentle +/-5% speed nudge locks MV frames within ~30ms without audible pitch shift or stutter
-        const nudge = Math.max(-0.05, Math.min(0.05, diff * 0.65));
+      } else if (absDiff > 0.09 || (isNudgingRef.current && absDiff > 0.035)) {
+        // Hysteresis deadband prevents constant browser media-pipeline re-clocking / stutter
+        isNudgingRef.current = true;
+        const nudge = Math.max(-0.035, Math.min(0.035, diff * 0.25));
         const targetRate = baseRate + nudge;
-        if (Math.abs(video.playbackRate - targetRate) > 0.003) {
+        if (Math.abs(video.playbackRate - targetRate) > 0.008) {
           video.playbackRate = targetRate;
         }
-      } else if (Math.abs(video.playbackRate - baseRate) > 0.005) {
-        video.playbackRate = baseRate;
+      } else {
+        isNudgingRef.current = false;
+        if (Math.abs(video.playbackRate - baseRate) > 0.005) {
+          video.playbackRate = baseRate;
+        }
       }
     }
 
@@ -213,27 +253,40 @@ export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
 
   return (
     <div
+      aria-hidden={audioOnly || undefined}
       className={`${
-        fullViewport ? 'fixed inset-0' : 'absolute inset-0'
-      } z-0 overflow-hidden pointer-events-none select-none bg-black ${className}`}
-      style={{
-        transform: 'translateZ(0)',
-      }}
+        audioOnly
+          ? 'fixed bottom-0 right-0 -z-10 w-px h-px opacity-0 pointer-events-none select-none overflow-hidden'
+          : `${
+              fullViewport ? 'fixed inset-0' : 'absolute inset-0'
+            } z-0 overflow-hidden pointer-events-none select-none bg-transparent`
+      } ${className}`}
+      style={
+        audioOnly
+          ? { contain: 'strict' }
+          : {
+              transform: 'translateZ(0)',
+            }
+      }
     >
       <video
         ref={videoRef}
         src={src}
         data-lumina-mv-stage={dspEngine === audioEngine ? 'true' : undefined}
+        data-lumina-mv-id={mvId || undefined}
         playsInline
         preload="auto"
         onLoadedMetadata={() => {
           const video = videoRef.current;
           if (!video) return;
-          if (Number.isFinite(targetTime) && targetTime > 0) {
-            try {
-              video.currentTime = targetTime;
-            } catch {
-              // ignore
+          const desired = targetTimeRef.current;
+          if (Number.isFinite(desired) && desired >= 0) {
+            if (Math.abs((video.currentTime || 0) - desired) > 0.05) {
+              try {
+                video.currentTime = desired;
+              } catch {
+                // ignore
+              }
             }
           }
           if (isPlayingRef.current) {
@@ -241,13 +294,26 @@ export const MvStageLayer: React.FC<MvStageLayerProps> = React.memo(({
             safePlayVideo(video);
           }
         }}
+        onLoadedData={() => {
+          const video = videoRef.current;
+          if (video) revealIfAligned(video);
+        }}
+        onCanPlay={() => {
+          const video = videoRef.current;
+          if (video) revealIfAligned(video);
+        }}
+        onSeeked={() => {
+          const video = videoRef.current;
+          if (video) revealIfAligned(video);
+        }}
         onEnded={() => onVideoEnded?.()}
         className="w-full h-full object-cover"
         style={{
-          opacity: 1,
+          opacity: audioOnly ? 0 : isFrameReady ? 1 : 0,
+          transition: audioOnly ? 'none' : 'opacity 260ms ease-out',
           filter: 'none',
-          transform: 'translateZ(0)',
-          willChange: 'transform',
+          transform: audioOnly ? undefined : 'translateZ(0)',
+          willChange: audioOnly ? 'auto' : 'transform, opacity',
         }}
       />
     </div>

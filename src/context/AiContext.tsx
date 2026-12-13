@@ -19,6 +19,7 @@ import { TrackMetadata } from '../types/music';
 import {
   fetchProviders,
   fetchStemServices,
+  saveBuiltinPreferredModel,
 } from '../services/ai/providerManager';
 import { useMusic } from './MusicContext';
 import { useTaskCenter } from './TaskCenterContext';
@@ -30,6 +31,7 @@ interface AiContextValue {
 
   providers: AiProviderConfig[];
   builtinGeminiAvailable: boolean;
+  builtinGeminiReason: string | null;
   defaultProviderId: string | null;
   selectedProviderId: string;
   setSelectedProviderId: (id: string) => void;
@@ -70,6 +72,25 @@ const AiContext = createContext<AiContextValue | null>(null);
 
 export const BUILTIN_GEMINI_PROVIDER_ID = '__builtin_gemini__';
 
+const BUILTIN_MODEL_STORAGE_KEY = 'lumina_builtin_gemini_model';
+
+function readPreferredBuiltinModel(availableModels?: string[]): string {
+  try {
+    const saved = window.localStorage.getItem(BUILTIN_MODEL_STORAGE_KEY)?.trim() || '';
+    if (
+      saved &&
+      (!availableModels ||
+        availableModels.length === 0 ||
+        availableModels.includes(saved))
+    ) {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'gemini-4-hydrogen';
+}
+
 export const AiProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
@@ -85,10 +106,13 @@ export const AiProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const [aiSubTab, setAiSubTab] = useState<AiSubTab>('assistant');
   const [providers, setProviders] = useState<AiProviderConfig[]>([]);
-  const [builtinGeminiAvailable, setBuiltinGeminiAvailable] = useState<boolean>(false);
+  const [builtinGeminiAvailable, setBuiltinGeminiAvailable] = useState<boolean>(true);
+  const [builtinGeminiReason, setBuiltinGeminiReason] = useState<string | null>(null);
   const [defaultProviderId, setDefaultProviderId] = useState<string | null>(null);
   const [selectedProviderId, setSelectedProviderIdState] = useState<string>('');
-  const [selectedModel, setSelectedModel] = useState<string>('');
+  const [selectedModel, setSelectedModelState] = useState<string>(() =>
+    readPreferredBuiltinModel()
+  );
   const [isLoadingProviders, setIsLoadingProviders] = useState(true);
 
   const [stemServices, setStemServices] = useState<StemServiceConfig[]>([]);
@@ -101,50 +125,74 @@ export const AiProvider: React.FC<{ children: React.ReactNode }> = ({
     setIsLoadingProviders(true);
     try {
       const data = await fetchProviders();
-      const hasBuiltin = Boolean(data.builtinGeminiAvailable);
-      setBuiltinGeminiAvailable(hasBuiltin);
+      const builtinAvail = data.builtinGeminiAvailable ?? true;
+      setBuiltinGeminiAvailable(builtinAvail);
+      setBuiltinGeminiReason(data.builtinGeminiReason ?? null);
 
-      const hasAnyReadyUserProvider = data.providers.some(
-        (p) => p.enabled && p.hasKey
+      const defaultEntryFromServer = data.providers.find(
+        (p) => p.id === data.defaultProviderId
+      );
+      const hasHealthyUserDefault = Boolean(
+        defaultEntryFromServer &&
+          defaultEntryFromServer.enabled &&
+          defaultEntryFromServer.hasKey &&
+          defaultEntryFromServer.connectionStatus !== 'error'
       );
       const isBuiltinDefault =
-        hasBuiltin &&
-        (data.defaultProviderId === BUILTIN_GEMINI_PROVIDER_ID ||
-          (!hasAnyReadyUserProvider && !data.defaultProviderId));
+        data.defaultProviderId === BUILTIN_GEMINI_PROVIDER_ID ||
+        !hasHealthyUserDefault ||
+        !data.defaultProviderId;
 
-      const mergedProviders: AiProviderConfig[] = hasBuiltin
-        ? [
-            {
-              id: BUILTIN_GEMINI_PROVIDER_ID,
-              name: '原生态 Google Gemini（内置免密钥）',
-              kind: 'gemini',
-              baseUrl: 'https://generativelanguage.googleapis.com',
-              model: 'gemini-4-hydrogen',
-              availableModels:
-                data.builtinGeminiModels && data.builtinGeminiModels.length > 0
-                  ? data.builtinGeminiModels
-                  : [
-                      '__builtin_auto_ensemble__',
-                      'gemini-4-hydrogen',
-                      'gemini-3.1-flash-lite',
-                      'gemini-4-argon',
-                    ],
-              maskedKey: '内置原生态服务',
-              hasKey: true,
-              enabled: true,
-              isDefault: isBuiltinDefault,
-              timeoutMs: 60000,
-              maxRequestsPerDay: 0,
-              requestsToday: 0,
-              connectionStatus: 'connected',
-              createdAt: 0,
-              updatedAt: 0,
-            },
-            ...data.providers.map((p) =>
-              isBuiltinDefault ? { ...p, isDefault: false } : p
-            ),
-          ]
-        : data.providers;
+      const builtinModels =
+        data.builtinGeminiModels && data.builtinGeminiModels.length > 0
+          ? data.builtinGeminiModels
+          : [
+              'gemini-4-hydrogen',
+              'gemini-3.1-flash-lite',
+              '__builtin_auto_ensemble__',
+            ];
+
+      const serverBuiltinModel =
+        typeof data.builtinPreferredModel === 'string' &&
+        data.builtinPreferredModel.trim() &&
+        builtinModels.includes(data.builtinPreferredModel.trim())
+          ? data.builtinPreferredModel.trim()
+          : '';
+      const preferredBuiltinModel =
+        serverBuiltinModel || readPreferredBuiltinModel(builtinModels);
+      try {
+        window.localStorage.setItem(BUILTIN_MODEL_STORAGE_KEY, preferredBuiltinModel);
+      } catch {
+        // ignore storage errors
+      }
+
+      const builtinEntry: AiProviderConfig = {
+        id: BUILTIN_GEMINI_PROVIDER_ID,
+        name: '原生态 Google Gemini（内置免密钥）',
+        kind: 'gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        model: preferredBuiltinModel,
+        availableModels: builtinModels,
+        maskedKey: '内置原生态服务',
+        hasKey: true,
+        isBuiltin: true,
+        enabled: true,
+        isDefault: isBuiltinDefault,
+        timeoutMs: 60000,
+        maxRequestsPerDay: 0,
+        requestsToday: 0,
+        connectionStatus: builtinAvail ? 'connected' : 'error',
+        lastError: data.builtinGeminiReason || undefined,
+        createdAt: 0,
+        updatedAt: 0,
+      };
+
+      const mergedProviders: AiProviderConfig[] = [
+        builtinEntry,
+        ...data.providers.map((p) =>
+          isBuiltinDefault ? { ...p, isDefault: false } : p
+        ),
+      ];
 
       setProviders(mergedProviders);
       setDefaultProviderId(
@@ -152,28 +200,27 @@ export const AiProvider: React.FC<{ children: React.ReactNode }> = ({
       );
 
       setSelectedProviderIdState((prev) => {
-        if (prev && mergedProviders.some((p) => p.id === prev)) {
+        if (prev && mergedProviders.some((p) => p.id === prev && p.enabled)) {
           return prev;
         }
         if (isBuiltinDefault) {
           return BUILTIN_GEMINI_PROVIDER_ID;
         }
-        const defaultEntry = mergedProviders.find(
-          (p) => p.id === data.defaultProviderId
+        if (
+          defaultEntryFromServer &&
+          defaultEntryFromServer.enabled &&
+          defaultEntryFromServer.hasKey &&
+          defaultEntryFromServer.connectionStatus !== 'error'
+        ) {
+          return defaultEntryFromServer.id;
+        }
+        const firstWorkingUser = data.providers.find(
+          (p) => p.enabled && p.hasKey && p.connectionStatus !== 'error'
         );
-        if (defaultEntry && defaultEntry.enabled && defaultEntry.hasKey) {
-          return defaultEntry.id;
+        if (firstWorkingUser) {
+          return firstWorkingUser.id;
         }
-        const firstReadyUser = data.providers.find(
-          (p) => p.enabled && p.hasKey
-        );
-        if (firstReadyUser) {
-          return firstReadyUser.id;
-        }
-        if (hasBuiltin) {
-          return BUILTIN_GEMINI_PROVIDER_ID;
-        }
-        return data.defaultProviderId || mergedProviders[0]?.id || '';
+        return BUILTIN_GEMINI_PROVIDER_ID;
       });
     } catch {
       // keep previous state
@@ -204,7 +251,7 @@ export const AiProvider: React.FC<{ children: React.ReactNode }> = ({
 
   useEffect(() => {
     if (activeProvider) {
-      setSelectedModel((prev) => {
+      setSelectedModelState((prev) => {
         if (
           prev &&
           (activeProvider.model === prev ||
@@ -215,16 +262,37 @@ export const AiProvider: React.FC<{ children: React.ReactNode }> = ({
         return activeProvider.model;
       });
     } else {
-      setSelectedModel('');
+      setSelectedModelState('');
     }
   }, [activeProvider]);
+
+  const setSelectedModel = useCallback(
+    (model: string) => {
+      setSelectedModelState(model);
+      if (selectedProviderId === BUILTIN_GEMINI_PROVIDER_ID && model.trim()) {
+        const cleanModel = model.trim();
+        try {
+          window.localStorage.setItem(BUILTIN_MODEL_STORAGE_KEY, cleanModel);
+        } catch {
+          // ignore storage errors
+        }
+        void saveBuiltinPreferredModel(cleanModel).catch(() => {});
+        setProviders((prev) =>
+          prev.map((p) =>
+            p.id === BUILTIN_GEMINI_PROVIDER_ID ? { ...p, model: cleanModel } : p
+          )
+        );
+      }
+    },
+    [selectedProviderId]
+  );
 
   const setSelectedProviderId = useCallback(
     (id: string) => {
       setSelectedProviderIdState(id);
       const found = providers.find((p) => p.id === id);
       if (found) {
-        setSelectedModel(found.model);
+        setSelectedModelState(found.model);
       }
     },
     [providers]
@@ -317,6 +385,7 @@ export const AiProvider: React.FC<{ children: React.ReactNode }> = ({
         openAiCenter,
         providers,
         builtinGeminiAvailable,
+        builtinGeminiReason,
         defaultProviderId,
         selectedProviderId,
         setSelectedProviderId,

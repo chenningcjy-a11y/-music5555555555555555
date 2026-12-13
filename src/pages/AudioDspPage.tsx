@@ -19,6 +19,7 @@ import {
 import { audioEngine } from '../audio/AudioEngine';
 import { StemSeparationPanel } from '../components/audio/StemSeparationPanel';
 import { VocalBackgroundControl } from '../components/audio/VocalBackgroundControl';
+import { useConfirmDialog } from '../context/ConfirmDialogContext';
 import { useMusic } from '../context/MusicContext';
 import {
   AUDIO_ONLY_BACKUP_OPTIONS,
@@ -102,10 +103,23 @@ export const AudioDspPage: React.FC = () => {
     reloadAllLibraryData,
     showToast,
   } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
 
   const [presetNameInput, setPresetNameInput] = useState('');
   const [presetBusy, setPresetBusy] = useState(false);
   const presetFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleOverwritePreset = async (presetId: string, presetName: string) => {
+    const ok = await confirmDanger({
+      title: '覆盖保存音效方案',
+      message: `确定要用当前调音台参数覆盖已保存方案「${presetName}」吗？`,
+      detail: '覆盖后该方案原有的 EQ、3D 环绕与混响参数将被替换。',
+      confirmLabel: '确认覆盖',
+      tone: 'warning',
+    });
+    if (!ok) return;
+    await overwriteAudioPreset(presetId);
+  };
 
   const activeSavedPreset = useMemo(
     () => savedAudioPresets.find((p) => p.id === activeAudioPresetId) || null,
@@ -250,7 +264,18 @@ export const AudioDspPage: React.FC = () => {
         <div className="flex items-center gap-3 shrink-0">
           <button
             type="button"
-            onClick={resetAudioSettings}
+            onClick={async () => {
+              const ok = await confirmDanger({
+                title: '恢复默认音效设置',
+                message:
+                  '确定要将当前音质模式、7 段均衡器 EQ、3D 环绕与混响参数全部重置为默认值吗？',
+                detail: '您已保存到「我的音效方案库」的预设方案不会被删除。',
+                confirmLabel: '确认恢复默认',
+                tone: 'warning',
+              });
+              if (!ok) return;
+              await resetAudioSettings();
+            }}
             className="px-4 py-2.5 rounded-xl bg-white/8 hover:bg-white/14 border border-white/12 text-xs font-medium text-white/85 flex items-center gap-1.5 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -336,7 +361,9 @@ export const AudioDspPage: React.FC = () => {
               <button
                 type="button"
                 disabled={presetBusy}
-                onClick={() => overwriteAudioPreset(activeSavedPreset.id)}
+                onClick={() =>
+                  void handleOverwritePreset(activeSavedPreset.id, activeSavedPreset.name)
+                }
                 className="px-4 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-xs font-semibold text-amber-100 flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" />
@@ -428,7 +455,7 @@ export const AudioDspPage: React.FC = () => {
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => overwriteAudioPreset(preset.id)}
+                        onClick={() => void handleOverwritePreset(preset.id, preset.name)}
                         title="用当前音效参数覆盖此方案"
                         className="px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/16 text-[11px] text-white/80 cursor-pointer flex items-center gap-1"
                       >
@@ -437,7 +464,17 @@ export const AudioDspPage: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => deleteAudioPreset(preset.id)}
+                        onClick={async () => {
+                          const ok = await confirmDanger({
+                            title: '删除音效方案',
+                            message: `确定要永久删除已保存的音效方案「${preset.name}」吗？`,
+                            detail: '删除后无法恢复。',
+                            confirmLabel: '确认删除',
+                            tone: 'danger',
+                          });
+                          if (!ok) return;
+                          await deleteAudioPreset(preset.id);
+                        }}
                         title="删除此音效方案"
                         className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-200 cursor-pointer"
                       >

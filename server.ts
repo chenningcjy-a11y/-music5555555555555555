@@ -11,9 +11,23 @@ import {
   downloadRemoteImageAsDataUrl,
   searchArtistAvatarPortraits,
 } from './server/artistAvatarSearch.ts';
+import { searchAlbumCovers } from './server/albumCoverSearch.ts';
+import {
+  isSafePublicUrl,
+  resolveWebSongAudio,
+  sanitizeDownloadFilename,
+  searchSongsAcrossWeb,
+  WebMusicSourceId,
+} from './server/musicWebSearch.ts';
+import {
+  AiMatchQueryGroupInput,
+  matchBestSongsWithAi,
+} from './server/musicAiMatch.ts';
 import {
   callProviderTextCompletion,
   extractJsonFromLlmText,
+  getBuiltinGeminiApiKey,
+  getBuiltinGeminiMissingReason,
   parseGeminiModelSpec,
   resolveEffectiveProviderWithKey,
 } from './server/ai/providerClient.ts';
@@ -38,9 +52,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getBuiltinGeminiApiKey();
   if (!apiKey) {
-    throw new Error('服务端未配置 GEMINI_API_KEY，请在 Secrets 面板配置后重试。');
+    throw new Error(getBuiltinGeminiMissingReason());
   }
   return new GoogleGenAI({
     apiKey,
@@ -405,6 +419,48 @@ async function startServer() {
         const sourceTrackArtist =
           typeof req.query.artist === 'string' ? req.query.artist : undefined;
 
+        let refineOptions: import('./src/types/music.ts').StemSeparationRefineOptions | undefined;
+        if (typeof req.query.refine === 'string' && req.query.refine.trim()) {
+          try {
+            const raw = JSON.parse(req.query.refine) as Record<string, unknown>;
+            if (raw && typeof raw === 'object') {
+              const qp =
+                raw.qualityPreset === 'ultra-clean' ||
+                raw.qualityPreset === 'preserve-harmony' ||
+                raw.qualityPreset === 'balanced'
+                  ? raw.qualityPreset
+                  : undefined;
+              const clampOpt = (val: unknown, min: number, max: number) => {
+                const n = Number(val);
+                return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : undefined;
+              };
+              refineOptions = {
+                qualityPreset: qp,
+                subBassCutoffHz: clampOpt(raw.subBassCutoffHz, 0, 160),
+                bleedSuppression: clampOpt(raw.bleedSuppression, 0, 1),
+                centerVocalFocus: clampOpt(raw.centerVocalFocus, 0, 1),
+                deEsserStrength: clampOpt(raw.deEsserStrength, 0, 1),
+                reverbTailKeep: clampOpt(raw.reverbTailKeep, 0, 1),
+                overlapSamples: clampOpt(raw.overlapSamples, 16384, 131072),
+                aiProviderName:
+                  typeof raw.aiProviderName === 'string'
+                    ? raw.aiProviderName.slice(0, 80)
+                    : undefined,
+                aiModelUsed:
+                  typeof raw.aiModelUsed === 'string'
+                    ? raw.aiModelUsed.slice(0, 120)
+                    : undefined,
+                aiAdvisorSummary:
+                  typeof raw.aiAdvisorSummary === 'string'
+                    ? raw.aiAdvisorSummary.slice(0, 300)
+                    : undefined,
+              };
+            }
+          } catch {
+            // Ignore malformed refine JSON and fall back to defaults
+          }
+        }
+
         const job = await enqueueServerStemJob({
           audioBuffer: body,
           ext,
@@ -412,6 +468,7 @@ async function startServer() {
           sourceTrackId,
           sourceTrackTitle,
           sourceTrackArtist,
+          refineOptions,
         });
 
         res.json({ jobId: job.id, job });
@@ -567,6 +624,240 @@ async function startServer() {
         candidates: [],
         error: err instanceof Error ? err.message : '歌手头像搜索引擎暂时不可用',
       });
+    }
+  });
+
+  // High-resolution album cover search & safe server-side download proxy
+  app.get('/api/album-cover', async (req, res) => {
+    const mode = typeof req.query.mode === 'string' ? req.query.mode.trim() : '';
+    if (mode === 'download') {
+      const targetUrl =
+        typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!targetUrl) {
+        res.status(400).json({ ok: false, error: '缺少专辑封面图片地址' });
+        return;
+      }
+      const downloadedDataUrl = await downloadRemoteImageAsDataUrl(targetUrl);
+      if (!downloadedDataUrl) {
+        res.status(422).json({ ok: false, error: '下载封面图片失败或地址受限，请尝试其他封面' });
+        return;
+      }
+      res.json({ ok: true, downloadedDataUrl, sourceUrl: targetUrl });
+      return;
+    }
+
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+    const artist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
+    const album = typeof req.query.album === 'string' ? req.query.album.trim() : '';
+
+    try {
+      const result = await searchAlbumCovers({ query: q, title, artist, album });
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        candidates: [],
+        error: err instanceof Error ? err.message : '专辑封面搜索引擎暂时不可用',
+      });
+    }
+  });
+
+  // Multi-source full-web song search & MP3 stream/download proxy
+  const VALID_WEB_SOURCES = new Set<WebMusicSourceId>(['netease', 'joox', 'kuwo', 'audius']);
+
+  app.get('/api/music/search', async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const srcRaw = typeof req.query.source === 'string' ? req.query.source.trim() : 'all';
+    if (!q) {
+      res.status(400).json({ error: '请输入要搜索的歌曲名称或歌手' });
+      return;
+    }
+    const sourceFilter: WebMusicSourceId | 'all' = VALID_WEB_SOURCES.has(srcRaw as WebMusicSourceId)
+      ? (srcRaw as WebMusicSourceId)
+      : 'all';
+
+    try {
+      const results = await searchSongsAcrossWeb(q, sourceFilter);
+      res.json({ ok: true, query: q, results });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        results: [],
+        error: err instanceof Error ? err.message : '全网搜歌服务暂时不可用，请稍后重试',
+      });
+    }
+  });
+
+  app.post('/api/music/ai-match', async (req, res) => {
+    try {
+      const rawGroups = Array.isArray(req.body?.queries)
+        ? (req.body.queries as AiMatchQueryGroupInput[])
+        : [];
+      const providerId =
+        typeof req.body?.providerId === 'string' ? req.body.providerId.trim() : undefined;
+      const modelName =
+        typeof req.body?.modelName === 'string' ? req.body.modelName.trim() : undefined;
+
+      if (rawGroups.length === 0) {
+        res.status(400).json({ ok: false, error: '缺少待匹配的歌曲搜索列表' });
+        return;
+      }
+
+      const result = await matchBestSongsWithAi({
+        groups: rawGroups,
+        providerId,
+        modelName,
+      });
+
+      res.json({
+        ok: true,
+        ...result,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI 智能选曲服务暂时不可用';
+      const statusCode = /GEMINI_API_KEY|API Key|400|403|禁用|未找到/.test(msg) ? 400 : 502;
+      res.status(statusCode).json({
+        ok: false,
+        error: msg,
+      });
+    }
+  });
+
+  app.get('/api/music/resolve', async (req, res) => {
+    const source = typeof req.query.source === 'string' ? req.query.source.trim() : '';
+    const urlId = typeof req.query.urlId === 'string' ? req.query.urlId.trim() : '';
+    const picId = typeof req.query.picId === 'string' ? req.query.picId.trim() : undefined;
+    const lyricId = typeof req.query.lyricId === 'string' ? req.query.lyricId.trim() : undefined;
+    const br = Number(req.query.br) || 320;
+
+    if (!VALID_WEB_SOURCES.has(source as WebMusicSourceId) || !urlId) {
+      res.status(400).json({ ok: false, error: '缺少有效的音乐来源或曲目 ID' });
+      return;
+    }
+
+    try {
+      const resolved = await resolveWebSongAudio({
+        source: source as WebMusicSourceId,
+        urlId,
+        picId,
+        lyricId,
+        br,
+      });
+      res.json(resolved);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '解析原曲 MP3 地址失败',
+      });
+    }
+  });
+
+  app.get('/api/music/download', async (req, res) => {
+    const source = typeof req.query.source === 'string' ? req.query.source.trim() : '';
+    const urlId = typeof req.query.urlId === 'string' ? req.query.urlId.trim() : '';
+    const title = typeof req.query.title === 'string' ? req.query.title.trim() : 'track';
+    const artist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
+    const br = Number(req.query.br) || 320;
+    const disposition = req.query.disposition === 'inline' ? 'inline' : 'attachment';
+
+    if (!VALID_WEB_SOURCES.has(source as WebMusicSourceId) || !urlId) {
+      res.status(400).json({ error: '缺少有效的音乐来源或曲目 ID' });
+      return;
+    }
+
+    try {
+      const resolved = await resolveWebSongAudio({
+        source: source as WebMusicSourceId,
+        urlId,
+        br,
+      });
+      if (!resolved.ok || !resolved.audioUrl) {
+        res.status(404).json({
+          error: resolved.error || '未能获取到可下载的原曲 MP3 文件，请尝试其他搜索结果',
+        });
+        return;
+      }
+
+      const safeUrl = await isSafePublicUrl(resolved.audioUrl);
+      if (!safeUrl) {
+        res.status(403).json({ error: '远程音频地址校验未通过' });
+        return;
+      }
+
+      const upstreamHeaders: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      };
+      if (disposition === 'inline' && typeof req.headers.range === 'string') {
+        upstreamHeaders.Range = req.headers.range;
+      }
+
+      const controller = new AbortController();
+      req.on('close', () => controller.abort());
+
+      const upstream = await fetch(safeUrl.toString(), {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: upstreamHeaders,
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(502).json({ error: `音频源响应异常 (${upstream.status})` });
+        return;
+      }
+
+      const finalSafe = await isSafePublicUrl(upstream.url || safeUrl.toString());
+      if (!finalSafe) {
+        res.status(403).json({ error: '重定向音频地址未通过安全校验' });
+        return;
+      }
+
+      const rawBaseName = artist ? `${title} - ${artist}` : title;
+      const safeFileName = `${sanitizeDownloadFilename(rawBaseName, 'lumina-song')}.mp3`;
+      const asciiFallback = safeFileName.replace(/[^\x20-\x7E]/g, '_') || 'track.mp3';
+
+      const contentType = upstream.headers.get('content-type') || 'audio/mpeg';
+      const contentLength = upstream.headers.get('content-length');
+      const contentRange = upstream.headers.get('content-range');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+
+      res.status(upstream.status);
+      res.setHeader(
+        'Content-Type',
+        contentType.includes('audio') ? contentType : 'audio/mpeg'
+      );
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      res.setHeader(
+        'Content-Disposition',
+        `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(
+          safeFileName
+        )}`
+      );
+
+      if (!upstream.body) {
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        res.send(buf);
+        return;
+      }
+
+      const { Readable } = await import('node:stream');
+      const nodeStream = Readable.fromWeb(
+        upstream.body as unknown as import('node:stream/web').ReadableStream
+      );
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : '原曲 MP3 下载代理失败',
+        });
+      }
     }
   });
 

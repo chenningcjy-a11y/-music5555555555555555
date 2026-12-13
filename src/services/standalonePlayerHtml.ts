@@ -1,4 +1,4 @@
-import { FontPresetId, TrackMetadata, TrackMvMeta } from '../types/music';
+import { FontPresetId, LiquidTypographySettings, TrackMetadata, TrackMvMeta } from '../types/music';
 
 export interface StandalonePlayerHtmlOptions {
   track: TrackMetadata;
@@ -9,6 +9,7 @@ export interface StandalonePlayerHtmlOptions {
   lyricsRelPath?: string;
   videoRelPath?: string;
   fontPreset?: FontPresetId;
+  liquidTypography?: LiquidTypographySettings;
   showBilingual?: boolean;
 }
 
@@ -57,11 +58,33 @@ export function buildStandalonePlayerHtml(opts: StandalonePlayerHtmlOptions): st
     lyricsRelPath,
     videoRelPath,
     fontPreset = 'modern',
+    liquidTypography,
     showBilingual = true,
   } = opts;
 
   const fontStack = getFontStackCss(fontPreset);
   const composerDisplay = (track.composer || '').trim() || track.artist || '';
+
+  const lt = liquidTypography;
+  const isLgEnabled = lt && lt.enabled;
+  const lgCssVars = isLgEnabled ? `
+    --lg-scale: ${(lt.fontScalePct / 100).toFixed(3)};
+    --lg-weight: ${lt.fontWeight};
+    --lg-tracking: ${lt.letterSpacingEm}em;
+    --lg-leading: ${lt.lineHeight};
+    --lg-specular: ${(lt.specularIntensityPct / 100).toFixed(3)};
+    --lg-translucency: ${(lt.glassTranslucencyPct / 100).toFixed(3)};
+    --lg-chromatic: ${(lt.refractionChromaticPct / 100).toFixed(3)};
+    --lg-shadow: ${(lt.depthShadowPct / 100).toFixed(3)};
+    --lg-blur: ${lt.glassBlurPx}px;
+    --lg-tint: ${(lt.liquidTintStrengthPct / 100).toFixed(3)};
+    --lumina-accent: ${track.palette.primary};
+    --lumina-secondary: ${track.palette.secondary};
+    --lg-font-family: ${getFontStackCss(lt.fontPreset === 'follow' ? fontPreset : lt.fontPreset)};
+  ` : '';
+
+  const lyricMainClass = isLgEnabled && lt.targets.lyrics ? 'lyric-main lumina-lg-lyric-active' : 'lyric-main';
+  const lyricTransClass = isLgEnabled && lt.targets.lyrics ? 'lyric-trans lumina-lg-lyric-sub' : 'lyric-trans';
 
   const payload = {
     title: track.title,
@@ -93,6 +116,7 @@ export function buildStandalonePlayerHtml(opts: StandalonePlayerHtmlOptions): st
       --p-rgb: ${track.palette.rgbPrimary.join(', ')};
       --s-rgb: ${track.palette.rgbSecondary.join(', ')};
       --font-stage: ${fontStack};
+      ${lgCssVars}
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
