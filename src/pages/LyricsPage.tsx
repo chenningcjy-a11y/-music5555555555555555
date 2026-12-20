@@ -192,6 +192,7 @@ export const LyricsPage: React.FC = () => {
             }
             isTranslating={isTranslatingLyrics}
             liquidGlassActive={isLiquidLyricsActive}
+            reducedMotion={Boolean(personalization.reducedMotion)}
           />
         </div>
 

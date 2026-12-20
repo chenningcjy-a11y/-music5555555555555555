@@ -80,13 +80,24 @@ export function getCompletedBreakIdsForAudioSeek(
 export function computeSyncedMvTime(
   audioTime: number,
   timeline: TrackMvTimelineConfig,
-  completedBreakIds: Set<string>
+  completedBreakIds: Set<string>,
+  skipAllMidBreaks = false
 ): number {
   const introOffset =
     timeline.introEnabled && timeline.introEndSec > 0.3
       ? timeline.introEndSec
       : 0;
-  const breakOffset = getCompletedBreakOffsetSec(timeline, completedBreakIds);
+  let breakOffset = 0;
+  if (skipAllMidBreaks) {
+    const sorted = normalizeMidBreaks(timeline.midBreaks || []);
+    for (const brk of sorted) {
+      if (completedBreakIds.has(brk.id) || audioTime >= brk.audioTriggerSec - 0.04) {
+        breakOffset += brk.mvEndSec - brk.mvStartSec;
+      }
+    }
+  } else {
+    breakOffset = getCompletedBreakOffsetSec(timeline, completedBreakIds);
+  }
   return Math.max(0, introOffset + audioTime + breakOffset);
 }
 
@@ -131,6 +142,8 @@ export function computeTheaterVisualState(params: {
   fadeOutSec?: number;
   outroStartMvSec?: number;
   allowIntroTailCrossfade?: boolean;
+  skipAllMidBreaks?: boolean;
+  skipOutro?: boolean;
 }): {
   uiOpacity: number;
   isTheaterClarity: boolean;
@@ -152,6 +165,8 @@ export function computeTheaterVisualState(params: {
     fadeOutSec = MV_FADE_LEAD_SEC,
     outroStartMvSec = 0,
     allowIntroTailCrossfade = true,
+    skipAllMidBreaks = false,
+    skipOutro = false,
   } = params;
 
   const safeFadeIn = Math.max(0, Math.min(10, Number.isFinite(fadeInSec) ? fadeInSec : MV_FADE_LEAD_SEC));
@@ -247,40 +262,43 @@ export function computeTheaterVisualState(params: {
   }
 
   // 2. Equal-power crossfade tail right after a Mid-Break -> Music boundary
-  for (const brk of sortedBreaks) {
-    if (
-      completedBreakIds?.has(brk.id) &&
-      audioTime >= brk.audioTriggerSec &&
-      audioTime < brk.audioTriggerSec + MV_AUDIO_OVERLAP_SEC
-    ) {
-      const t = Math.max(
-        0,
-        Math.min(1, (audioTime - brk.audioTriggerSec) / MV_AUDIO_OVERLAP_SEC)
-      );
-      songAudioGain = Math.min(songAudioGain, Math.sin(t * Math.PI * 0.5));
-      mvAudioGain = Math.max(mvAudioGain, Math.cos(t * Math.PI * 0.5));
+  if (!skipAllMidBreaks) {
+    for (const brk of sortedBreaks) {
+      if (
+        completedBreakIds?.has(brk.id) &&
+        audioTime >= brk.audioTriggerSec &&
+        audioTime < brk.audioTriggerSec + MV_AUDIO_OVERLAP_SEC
+      ) {
+        const t = Math.max(
+          0,
+          Math.min(1, (audioTime - brk.audioTriggerSec) / MV_AUDIO_OVERLAP_SEC)
+        );
+        songAudioGain = Math.min(songAudioGain, Math.sin(t * Math.PI * 0.5));
+        mvAudioGain = Math.max(mvAudioGain, Math.cos(t * Math.PI * 0.5));
+      }
+    }
+
+    // 3. Equal-power pre-crossfade right before an upcoming Mid-Break
+    for (const brk of sortedBreaks) {
+      if (completedBreakIds?.has(brk.id)) continue;
+      const dist = brk.audioTriggerSec - audioTime;
+      if (dist >= 0 && dist <= MV_PRE_CROSSFADE_SEC) {
+        const p = Math.max(0, Math.min(1, 1 - dist / MV_PRE_CROSSFADE_SEC));
+        songAudioGain = Math.min(songAudioGain, Math.cos(p * Math.PI * 0.5));
+        mvAudioGain = Math.max(mvAudioGain, Math.sin(p * Math.PI * 0.5));
+      }
     }
   }
 
-  // 3. Equal-power pre-crossfade right before an upcoming Mid-Break
-  for (const brk of sortedBreaks) {
-    if (completedBreakIds?.has(brk.id)) continue;
-    const dist = brk.audioTriggerSec - audioTime;
-    if (dist >= 0 && dist <= MV_PRE_CROSSFADE_SEC) {
-      const p = Math.max(0, Math.min(1, 1 - dist / MV_PRE_CROSSFADE_SEC));
-      songAudioGain = Math.min(songAudioGain, Math.cos(p * Math.PI * 0.5));
-      mvAudioGain = Math.max(mvAudioGain, Math.sin(p * Math.PI * 0.5));
-    }
-  }
-
-  // 4. Equal-power pre-crossfade right before Outro
-  if (timeline.outroEnabled && audioDuration > 0) {
+  // 4. Equal-power pre-crossfade right before Outro (suppressed completely when skipOutro is on)
+  if (!skipOutro && timeline.outroEnabled && audioDuration > 0) {
     const distToEnd = audioDuration - audioTime;
     if (distToEnd >= 0 && distToEnd <= MV_PRE_CROSSFADE_SEC) {
       const endSyncMv = computeSyncedMvTime(
         audioDuration,
         timeline,
-        completedBreakIds || new Set<string>()
+        completedBreakIds || new Set<string>(),
+        skipAllMidBreaks
       );
       const outroEnd = timeline.outroEndSec || mvDurationSec || 0;
       if (outroEnd > endSyncMv + 0.5) {
@@ -293,28 +311,31 @@ export function computeTheaterVisualState(params: {
 
   // Anticipatory UI fade-out ahead of mid-break or outro
   if (safeFadeOut > 0.05) {
-    for (const brk of sortedBreaks) {
-      if (completedBreakIds?.has(brk.id)) continue;
-      const dist = brk.audioTriggerSec - audioTime;
-      if (dist >= 0 && dist <= safeFadeOut) {
-        return {
-          uiOpacity: Math.max(0, Math.min(1, dist / safeFadeOut)),
-          isTheaterClarity: true,
-          skipLabel: null,
-          skipSubLabel: null,
-          songAudioGain,
-          mvAudioGain,
-        };
+    if (!skipAllMidBreaks) {
+      for (const brk of sortedBreaks) {
+        if (completedBreakIds?.has(brk.id)) continue;
+        const dist = brk.audioTriggerSec - audioTime;
+        if (dist >= 0 && dist <= safeFadeOut) {
+          return {
+            uiOpacity: Math.max(0, Math.min(1, dist / safeFadeOut)),
+            isTheaterClarity: true,
+            skipLabel: null,
+            skipSubLabel: null,
+            songAudioGain,
+            mvAudioGain,
+          };
+        }
       }
     }
 
-    if (timeline.outroEnabled && audioDuration > 0) {
+    if (!skipOutro && timeline.outroEnabled && audioDuration > 0) {
       const distToEnd = audioDuration - audioTime;
       if (distToEnd >= 0 && distToEnd <= safeFadeOut) {
         const endSyncMv = computeSyncedMvTime(
           audioDuration,
           timeline,
-          completedBreakIds || new Set<string>()
+          completedBreakIds || new Set<string>(),
+          skipAllMidBreaks
         );
         const outroEnd = timeline.outroEndSec || mvDurationSec || 0;
         if (outroEnd > endSyncMv + 0.5) {

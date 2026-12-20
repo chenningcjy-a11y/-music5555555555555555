@@ -473,6 +473,162 @@ input[type="range"].lumina-range-vertical {
   animation: luminaActiveLineGlide 650ms cubic-bezier(0.2, 1.12, 0.36, 1) both;
 }
 
+/* --- Time-Jump (e.g. 2s -> 2:00) GPU-Composited Dynamic Choreography --- */
+@keyframes luminaLyricLeapForward {
+  0% {
+    opacity: 0.16;
+    transform: translate3d(0, 34px, 0) scale(0.91);
+  }
+  52% {
+    opacity: 1;
+    transform: translate3d(8px, -6px, 0) scale(1.045);
+  }
+  78% {
+    transform: translate3d(5px, 2px, 0) scale(1.012);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(6px, 0, 0) scale(1.02);
+  }
+}
+
+@keyframes luminaLyricLeapBackward {
+  0% {
+    opacity: 0.16;
+    transform: translate3d(0, -34px, 0) scale(0.91);
+  }
+  52% {
+    opacity: 1;
+    transform: translate3d(8px, 6px, 0) scale(1.045);
+  }
+  78% {
+    transform: translate3d(5px, -2px, 0) scale(1.012);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(6px, 0, 0) scale(1.02);
+  }
+}
+
+.lumina-lyric-leap-forward {
+  animation: luminaLyricLeapForward 620ms cubic-bezier(0.22, 1.24, 0.36, 1) both;
+}
+.lumina-lyric-leap-backward {
+  animation: luminaLyricLeapBackward 620ms cubic-bezier(0.22, 1.24, 0.36, 1) both;
+}
+
+@keyframes luminaThreeLineLeapForward {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(0, 36px, 0) scale(0.92);
+  }
+  55% {
+    opacity: 1;
+    transform: translate3d(0, -5px, 0) scale(1.032);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes luminaThreeLineLeapBackward {
+  0% {
+    opacity: 0.08;
+    transform: translate3d(0, -36px, 0) scale(0.92);
+  }
+  55% {
+    opacity: 1;
+    transform: translate3d(0, 5px, 0) scale(1.032);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.lumina-three-line-leap-forward {
+  animation: luminaThreeLineLeapForward 600ms cubic-bezier(0.22, 1.24, 0.36, 1) both;
+}
+.lumina-three-line-leap-backward {
+  animation: luminaThreeLineLeapBackward 600ms cubic-bezier(0.22, 1.24, 0.36, 1) both;
+}
+
+@keyframes luminaCoverJumpForward {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  36% {
+    transform: translate3d(0, -6px, 0) scale(1.036);
+  }
+  68% {
+    transform: translate3d(0, 2px, 0) scale(0.992);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes luminaCoverJumpBackward {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  36% {
+    transform: translate3d(0, 5px, 0) scale(0.972);
+  }
+  70% {
+    transform: translate3d(0, -2px, 0) scale(1.016);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.lumina-cover-jump-forward {
+  animation: luminaCoverJumpForward 520ms cubic-bezier(0.22, 1.28, 0.36, 1) both;
+}
+.lumina-cover-jump-backward {
+  animation: luminaCoverJumpBackward 520ms cubic-bezier(0.22, 1.28, 0.36, 1) both;
+}
+
+@keyframes luminaCoverJumpSheen {
+  0% {
+    opacity: 0;
+    transform: translate3d(-120%, 0, 0) skewX(-18deg);
+  }
+  35% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(220%, 0, 0) skewX(-18deg);
+  }
+}
+
+.lumina-cover-jump-sheen {
+  animation: luminaCoverJumpSheen 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes luminaSeekJumpPulse {
+  0% {
+    opacity: 0.95;
+    transform: translate3d(-100%, -50%, 0) scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0%, -50%, 0) scale(1.35);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(30%, -50%, 0) scale(0.9);
+  }
+}
+
+.lumina-seek-jump-comet {
+  animation: luminaSeekJumpPulse 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+
 
 
 @media (prefers-reduced-motion: reduce) {
@@ -780,3 +936,27 @@ input[type="range"].lumina-range-vertical {
     display: none;
   }
 }
+
+/* Global performance switch: disable GPU-heavy backdrop-filter blur effects */
+html[data-perf-blur="off"] [class*="backdrop-blur"],
+html[data-perf-blur="off"] .lumina-ios27-glass {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-perf-blur="off"] .lumina-ios27-glass {
+  will-change: auto;
+  background: rgba(24, 18, 28, 0.78) !important;
+}
+
+html[data-perf-blur="off"] aside[class*="backdrop-blur"],
+html[data-perf-blur="off"] header[class*="backdrop-blur"],
+html[data-perf-blur="off"] footer[class*="backdrop-blur"],
+html[data-perf-blur="off"] nav[class*="backdrop-blur"] {
+  background-color: rgba(14, 7, 14, 0.9) !important;
+}
+
+html[data-perf-blur="off"] [class*="backdrop-blur-2xl"] {
+  background-color: rgba(20, 10, 18, 0.92) !important;
+}
+

@@ -17,8 +17,11 @@ import { AlbumCoverCandidate } from '../types/music';
 const SOURCE_FILTERS = [
   '全部来源',
   'iTunes 高清库',
-  'Deezer 专辑库',
   '网易云专辑库',
+  'QQ 音乐专辑库',
+  'Deezer 专辑库',
+  'MusicBrainz 典藏库',
+  '酷我专辑库',
   '网页高清图搜',
 ] as const;
 
@@ -37,6 +40,7 @@ export const AlbumCoverSearchPage: React.FC = () => {
   );
   const [query, setQuery] = useState('');
   const [activeSource, setActiveSource] = useState<(typeof SOURCE_FILTERS)[number]>('全部来源');
+  const [onlyHighRes, setOnlyHighRes] = useState(false);
   const [candidates, setCandidates] = useState<AlbumCoverCandidate[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
@@ -129,23 +133,28 @@ export const AlbumCoverSearchPage: React.FC = () => {
     }
   }, [targetTrack, runSearch]);
 
+  const isHighResCover = (c: AlbumCoverCandidate) =>
+    Boolean(c.resolution && /(1400|1200|1000|3000|2000)/.test(c.resolution));
+
   const filteredCandidates = useMemo(() => {
     return candidates.filter((c) => {
       if (failedImageIds.has(c.id)) return false;
+      if (onlyHighRes && !isHighResCover(c)) return false;
       if (activeSource === '全部来源') return true;
       return c.source === activeSource;
     });
-  }, [candidates, activeSource, failedImageIds]);
+  }, [candidates, activeSource, failedImageIds, onlyHighRes]);
 
   const sourceCounts = useMemo(() => {
     const counts: Record<string, number> = { 全部来源: 0 };
     for (const c of candidates) {
       if (failedImageIds.has(c.id)) continue;
+      if (onlyHighRes && !isHighResCover(c)) continue;
       counts['全部来源']++;
       counts[c.source] = (counts[c.source] || 0) + 1;
     }
     return counts;
-  }, [candidates, failedImageIds]);
+  }, [candidates, failedImageIds, onlyHighRes]);
 
   const handleApplyCover = async (cover: AlbumCoverCandidate) => {
     if (!targetTrack) {
@@ -431,15 +440,28 @@ export const AlbumCoverSearchPage: React.FC = () => {
             })}
           </div>
 
-          <button
-            type="button"
-            onClick={() => void runSearch(query)}
-            disabled={isSearching}
-            className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-xs text-white/85 flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isSearching ? 'animate-spin' : ''}`} />
-            <span>刷新封面结果</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setOnlyHighRes((v) => !v)}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                onlyHighRes
+                  ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                  : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/12 text-white/80'
+              }`}
+            >
+              仅看超清 ≥1000px
+            </button>
+            <button
+              type="button"
+              onClick={() => void runSearch(query)}
+              disabled={isSearching}
+              className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-xs text-white/85 flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSearching ? 'animate-spin' : ''}`} />
+              <span>刷新封面结果</span>
+            </button>
+          </div>
         </div>
       )}
 

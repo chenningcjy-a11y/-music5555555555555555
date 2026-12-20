@@ -3,11 +3,13 @@ export type NavPage =
   | 'search'
   | 'album-cover'
   | 'library'
+  | 'stems'
   | 'playlists'
   | 'lyrics'
   | 'mv'
   | 'ai-mv-sync'
   | 'audio'
+  | 'music-lab'
   | 'ai'
   | 'tasks'
   | 'fonts'
@@ -139,12 +141,26 @@ export interface SavedAudioPreset {
 
 export type SeparationEngineMode = 'auto' | 'local' | 'server';
 
+export type BuiltInMdxModelId =
+  | 'UVR-MDX-NET-Voc_FT'
+  | 'UVR-MDX-NET-Inst_HQ_5'
+  | 'UVR-MDX-NET-Inst_HQ_4'
+  | 'UVR-MDX-NET-Inst_HQ_3'
+  | 'UVR_MDXNET_Main'
+  | 'Kim_Vocal_2'
+  | 'Kim_Vocal_1'
+  | 'UVR_MDXNET_KARA_2'
+  | 'UVR-MDX-Ensemble'
+  | 'UVR-MDX-HQ5-Ensemble'
+  | 'UVR-MDX-Kim-Ensemble';
+
 export type StemSeparationQuality =
   | 'ultra-clean'
   | 'balanced'
   | 'preserve-harmony';
 
 export interface StemSeparationRefineOptions {
+  mdxModelId?: BuiltInMdxModelId;
   qualityPreset?: StemSeparationQuality;
   subBassCutoffHz?: number;
   bleedSuppression?: number;
@@ -168,6 +184,7 @@ export type SeparationStatus =
   | 'error';
 
 export interface TrackStemsRecord {
+  versionId?: string;
   trackId: string;
   vocalBlob: Blob;
   instrumentalBlob: Blob;
@@ -178,9 +195,11 @@ export interface TrackStemsRecord {
   createdAt: number;
   qualityPreset?: StemSeparationQuality;
   aiAdvisorSummary?: string;
+  refineOptions?: StemSeparationRefineOptions;
 }
 
 export interface TrackStemsMeta {
+  versionId?: string;
   trackId: string;
   modelId: string;
   modelName: string;
@@ -191,6 +210,7 @@ export interface TrackStemsMeta {
   instrumentalSizeBytes: number;
   qualityPreset?: StemSeparationQuality;
   aiAdvisorSummary?: string;
+  refineOptions?: StemSeparationRefineOptions;
 }
 
 export interface SeparationProgressState {
@@ -263,6 +283,9 @@ export interface PersonalizationSettings {
   glowIntensity: number; // 0 to 100
   animationIntensity: AnimationIntensity;
   reducedMotion?: boolean;
+  enableGlassBlur?: boolean; // Toggle heavy backdrop-filter blur effects globally
+  showBackgroundBlobs?: boolean; // Toggle 4 large animated background gradient blobs
+  showBackgroundRipples?: boolean; // Toggle fullscreen background ripple canvas
   showBilingualLyrics: boolean;
   showWordSync: boolean;
   lyricJumpStyle?: LyricJumpStyle;
@@ -377,7 +400,7 @@ export interface BackupSelectionOptions {
   includeAiData: boolean;
 }
 
-export type WebMusicSourceId = 'netease' | 'joox' | 'kuwo' | 'audius';
+export type WebMusicSourceId = 'netease' | 'joox' | 'kuwo' | 'kugou' | 'audius';
 
 export interface WebSongSearchResult {
   id: string;
@@ -418,4 +441,43 @@ export interface AlbumCoverCandidate {
   resolution?: string;
   releaseYear?: string;
 }
+
+export interface MusicLabSettings {
+  enabled: boolean;
+  // Sampling & Quantization
+  targetSampleRateHz: number; // 6000 to 48000 Hz
+  bitDepth: number; // 4 to 24 bits
+  ditherAmount: number; // 0 to 100 %
+  playbackRate: number; // 0.5 to 2.0 x
+  preservesPitch: boolean;
+  fineTuneCents: number; // -1200 to +1200 cents (applies to stem buffer sources / varispeed mode)
+  // Frequency Filters & Harmonics
+  highpassHz: number; // 20 to 2000 Hz
+  highpassQ: number; // 0.5 to 10
+  lowpassHz: number; // 800 to 20000 Hz
+  lowpassQ: number; // 0.5 to 10
+  midFocusFreqHz: number; // 300 to 5000 Hz
+  midFocusGainDb: number; // -12 to +12 dB
+  subBassHarmonic: number; // 0 to 100 %
+  airPresenceGainDb: number; // -12 to +12 dB
+  // Saturation & Dynamics
+  tubeDrive: number; // 0 to 100 %
+  compressorThresholdDb: number; // -48 to 0 dB
+  compressorRatio: number; // 1 to 20
+  compressorAttackMs: number; // 1 to 100 ms
+  compressorReleaseMs: number; // 40 to 800 ms
+  // Space, Delay & Channel Matrix
+  stereoPan: number; // -100 to +100
+  labStereoWidth: number; // 0 to 200 %
+  haasDelayMs: number; // 0 to 35 ms
+  echoDelayMs: number; // 40 to 800 ms
+  echoFeedback: number; // 0 to 75 %
+  echoMix: number; // 0 to 65 %
+  reverbDecaySec: number; // 0.4 to 5.5 s
+  reverbWet: number; // 0 to 80 %
+  monoFold: boolean;
+  phaseInvertRight: boolean;
+  outputTrimDb: number; // -12 to +6 dB
+}
+
 

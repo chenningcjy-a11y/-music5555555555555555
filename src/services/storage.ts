@@ -7,6 +7,7 @@ import {
 import {
   ArtistAvatarRecord,
   AudioDspSettings,
+  MusicLabSettings,
   PendingMvTimelineRecord,
   PersonalizationSettings,
   PlaybackPrefs,
@@ -18,20 +19,25 @@ import {
   TrackStemsMeta,
   TrackStemsRecord,
 } from '../types/music';
+import { normalizeMusicLabSettings } from '../audio/musicLabMath';
 import {
   DEFAULT_AUDIO_SETTINGS,
+  DEFAULT_MUSIC_LAB_SETTINGS,
   DEFAULT_PERSONALIZATION,
   DEFAULT_PLAYBACK_PREFS,
 } from '../utils/constants';
 
 const DB_NAME = 'lumina-music-db';
-const DB_VERSION = 7;
+const DB_VERSION = 9;
 
 const STORE_TRACKS = 'tracks';
 const STORE_BLOBS = 'audioBlobs';
 const STORE_PLAYLISTS = 'playlists';
 const STORE_SETTINGS = 'settings';
 const STORE_STEMS = 'stems';
+const STORE_STEM_METAS = 'stemMetas';
+const STORE_STEM_VERSIONS = 'stemVersions';
+const STORE_STEM_VERSION_METAS = 'stemVersionMetas';
 const STORE_MODELS = 'models';
 const STORE_AI_TASKS = 'ai_tasks';
 const STORE_MVS = 'mvs';
@@ -65,6 +71,17 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_STEMS)) {
         db.createObjectStore(STORE_STEMS, { keyPath: 'trackId' });
+      }
+      if (!db.objectStoreNames.contains(STORE_STEM_METAS)) {
+        db.createObjectStore(STORE_STEM_METAS, { keyPath: 'trackId' });
+      }
+      if (!db.objectStoreNames.contains(STORE_STEM_VERSIONS)) {
+        const svStore = db.createObjectStore(STORE_STEM_VERSIONS, { keyPath: 'versionId' });
+        svStore.createIndex('by_trackId', 'trackId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_STEM_VERSION_METAS)) {
+        const svmStore = db.createObjectStore(STORE_STEM_VERSION_METAS, { keyPath: 'versionId' });
+        svmStore.createIndex('by_trackId', 'trackId', { unique: false });
       }
       if (!db.objectStoreNames.contains(STORE_MODELS)) {
         db.createObjectStore(STORE_MODELS);
@@ -173,14 +190,33 @@ export async function getAudioBlob(trackId: string): Promise<Blob | undefined> {
 export async function deleteTrackById(trackId: string): Promise<void> {
   const db = await openDatabase();
   const trackMvs = await getTrackMvs(trackId);
+  const versionMetas = await getStemVersionMetasForTrack(trackId);
   return new Promise((resolve, reject) => {
     const tx = db.transaction(
-      [STORE_TRACKS, STORE_BLOBS, STORE_STEMS, STORE_MVS, STORE_MV_BLOBS],
+      [
+        STORE_TRACKS,
+        STORE_BLOBS,
+        STORE_STEMS,
+        STORE_STEM_METAS,
+        STORE_STEM_VERSIONS,
+        STORE_STEM_VERSION_METAS,
+        STORE_MVS,
+        STORE_MV_BLOBS,
+      ],
       'readwrite'
     );
     tx.objectStore(STORE_TRACKS).delete(trackId);
     tx.objectStore(STORE_BLOBS).delete(trackId);
     tx.objectStore(STORE_STEMS).delete(trackId);
+    tx.objectStore(STORE_STEM_METAS).delete(trackId);
+    const svStore = tx.objectStore(STORE_STEM_VERSIONS);
+    const svmStore = tx.objectStore(STORE_STEM_VERSION_METAS);
+    for (const vm of versionMetas) {
+      if (vm.versionId) {
+        svStore.delete(vm.versionId);
+        svmStore.delete(vm.versionId);
+      }
+    }
     const mvStore = tx.objectStore(STORE_MVS);
     const mvBlobStore = tx.objectStore(STORE_MV_BLOBS);
     for (const mv of trackMvs) {
@@ -192,12 +228,95 @@ export async function deleteTrackById(trackId: string): Promise<void> {
   });
 }
 
+const STEM_METAS_MIGRATED_KEY = 'lumina_stem_metas_migrated_v1';
+
+function ensureStemVersionId(r: {
+  versionId?: string;
+  trackId: string;
+  createdAt?: number;
+  modelId?: string;
+}): string {
+  if (r.versionId && r.versionId.trim()) return r.versionId;
+  return `sv-${r.trackId}-${r.createdAt || 0}-${(r.modelId || 'mdx').replace(/[^a-zA-Z0-9_-]/g, '')}`;
+}
+
+function buildStemMeta(r: TrackStemsRecord): TrackStemsMeta {
+  const versionId = ensureStemVersionId(r);
+  return {
+    versionId,
+    trackId: r.trackId,
+    modelId: r.modelId,
+    modelName: r.modelName,
+    engineUsed: r.engineUsed,
+    duration: r.duration,
+    createdAt: r.createdAt,
+    vocalSizeBytes: r.vocalBlob?.size || 0,
+    instrumentalSizeBytes: r.instrumentalBlob?.size || 0,
+    qualityPreset: r.qualityPreset,
+    aiAdvisorSummary: r.aiAdvisorSummary,
+    refineOptions: r.refineOptions,
+  };
+}
+
 export async function saveTrackStems(record: TrackStemsRecord): Promise<void> {
   const db = await openDatabase();
+  const versionId =
+    record.versionId && record.versionId.trim()
+      ? record.versionId
+      : `sv-${record.trackId}-${record.createdAt || Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const normalizedRecord: TrackStemsRecord = {
+    ...record,
+    versionId,
+  };
+  record.versionId = versionId;
+  const meta = buildStemMeta(normalizedRecord);
+
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_STEMS, 'readwrite');
-    tx.objectStore(STORE_STEMS).put(record);
-    tx.oncomplete = () => resolve();
+    const tx = db.transaction(
+      [STORE_STEMS, STORE_STEM_METAS, STORE_STEM_VERSIONS, STORE_STEM_VERSION_METAS],
+      'readwrite'
+    );
+    const stemsStore = tx.objectStore(STORE_STEMS);
+    const stemMetasStore = tx.objectStore(STORE_STEM_METAS);
+    const versionsStore = tx.objectStore(STORE_STEM_VERSIONS);
+    const versionMetasStore = tx.objectStore(STORE_STEM_VERSION_METAS);
+
+    // Non-destructive archive: before switching active trackId slot to the new record,
+    // ensure any pre-existing record for this track is preserved in version history.
+    const existingReq = stemsStore.get(normalizedRecord.trackId);
+    existingReq.onsuccess = () => {
+      const existing = existingReq.result as TrackStemsRecord | undefined;
+      if (existing && existing.trackId) {
+        const existingVid = ensureStemVersionId(existing);
+        if (existingVid !== versionId) {
+          const archivedRecord: TrackStemsRecord = {
+            ...existing,
+            versionId: existingVid,
+          };
+          versionsStore.put(archivedRecord);
+          versionMetasStore.put(buildStemMeta(archivedRecord));
+        }
+      }
+      stemsStore.put(normalizedRecord);
+      stemMetasStore.put(meta);
+      versionsStore.put(normalizedRecord);
+      versionMetasStore.put(meta);
+    };
+    existingReq.onerror = () => {
+      stemsStore.put(normalizedRecord);
+      stemMetasStore.put(meta);
+      versionsStore.put(normalizedRecord);
+      versionMetasStore.put(meta);
+    };
+
+    tx.oncomplete = () => {
+      try {
+        localStorage.setItem(STEM_METAS_MIGRATED_KEY, '1');
+      } catch {
+        // ignore storage quota
+      }
+      resolve();
+    };
     tx.onerror = () => {
       const err = tx.error;
       if (err && err.name === 'QuotaExceededError') {
@@ -219,26 +338,269 @@ export async function getTrackStems(
   >;
 }
 
+export async function getStemVersionRecord(
+  versionId: string
+): Promise<TrackStemsRecord | undefined> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_STEM_VERSIONS, 'readonly');
+  const direct = (await wrapRequest(
+    tx.objectStore(STORE_STEM_VERSIONS).get(versionId)
+  )) as TrackStemsRecord | undefined;
+  if (direct) return direct;
+
+  // Fallback for legacy single-slot stems created before version history upgrade
+  let found: TrackStemsRecord | undefined;
+  await new Promise<void>((resolve) => {
+    const fallbackTx = db.transaction(STORE_STEMS, 'readonly');
+    const req = fallbackTx.objectStore(STORE_STEMS).openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        const rec = cursor.value as TrackStemsRecord;
+        if (rec && ensureStemVersionId(rec) === versionId) {
+          found = { ...rec, versionId };
+          resolve();
+          return;
+        }
+        cursor.continue();
+      } else {
+        resolve();
+      }
+    };
+    req.onerror = () => resolve();
+  });
+  return found;
+}
+
+export async function getAllStemVersionMetas(): Promise<TrackStemsMeta[]> {
+  const db = await openDatabase();
+  const [versionList, activeList] = await Promise.all([
+    wrapRequest(
+      db.transaction(STORE_STEM_VERSION_METAS, 'readonly').objectStore(STORE_STEM_VERSION_METAS).getAll()
+    )
+      .then((v) => v as TrackStemsMeta[])
+      .catch(() => [] as TrackStemsMeta[]),
+    getAllStemMetas().catch(() => [] as TrackStemsMeta[]),
+  ]);
+
+  const byVid = new Map<string, TrackStemsMeta>();
+  for (const item of versionList) {
+    const vid = ensureStemVersionId(item);
+    byVid.set(vid, { ...item, versionId: vid });
+  }
+
+  for (const active of activeList) {
+    const vid = ensureStemVersionId(active);
+    const hasMatch =
+      byVid.has(vid) ||
+      Array.from(byVid.values()).some(
+        (v) =>
+          v.trackId === active.trackId &&
+          v.createdAt === active.createdAt &&
+          v.modelId === active.modelId
+      );
+    if (!hasMatch) {
+      byVid.set(vid, { ...active, versionId: vid });
+    }
+  }
+
+  return Array.from(byVid.values()).sort(
+    (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+  );
+}
+
+export async function getStemVersionMetasForTrack(
+  trackId: string
+): Promise<TrackStemsMeta[]> {
+  const all = await getAllStemVersionMetas();
+  return all.filter((m) => m.trackId === trackId);
+}
+
+export async function activateStemVersion(
+  trackId: string,
+  versionId: string
+): Promise<TrackStemsMeta | null> {
+  const rec = await getStemVersionRecord(versionId);
+  if (!rec || rec.trackId !== trackId) return null;
+  const normalized: TrackStemsRecord = {
+    ...rec,
+    versionId: ensureStemVersionId(rec),
+  };
+  const meta = buildStemMeta(normalized);
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(
+      [STORE_STEMS, STORE_STEM_METAS, STORE_STEM_VERSIONS, STORE_STEM_VERSION_METAS],
+      'readwrite'
+    );
+    tx.objectStore(STORE_STEMS).put(normalized);
+    tx.objectStore(STORE_STEM_METAS).put(meta);
+    tx.objectStore(STORE_STEM_VERSIONS).put(normalized);
+    tx.objectStore(STORE_STEM_VERSION_METAS).put(meta);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  return meta;
+}
+
+export async function deleteStemVersion(
+  trackId: string,
+  versionId: string
+): Promise<{ nextActiveMeta: TrackStemsMeta | null }> {
+  const db = await openDatabase();
+  const [activeMeta, remainingForTrack] = await Promise.all([
+    wrapRequest(
+      db.transaction(STORE_STEM_METAS, 'readonly').objectStore(STORE_STEM_METAS).get(trackId)
+    )
+      .then((v) => v as TrackStemsMeta | undefined)
+      .catch(() => undefined),
+    getStemVersionMetasForTrack(trackId),
+  ]);
+
+  const remaining = remainingForTrack.filter(
+    (m) => ensureStemVersionId(m) !== versionId
+  );
+
+  const activeVid = activeMeta ? ensureStemVersionId(activeMeta) : null;
+  const deletingActive = activeVid === versionId;
+
+  let nextActiveRecord: TrackStemsRecord | undefined;
+  let nextActiveMeta: TrackStemsMeta | null = activeMeta
+    ? { ...activeMeta, versionId: activeVid! }
+    : null;
+
+  if (deletingActive) {
+    if (remaining.length > 0) {
+      const candidate = remaining[0];
+      const rec = await getStemVersionRecord(ensureStemVersionId(candidate));
+      if (rec) {
+        nextActiveRecord = { ...rec, versionId: ensureStemVersionId(rec) };
+        nextActiveMeta = buildStemMeta(nextActiveRecord);
+      } else {
+        nextActiveMeta = null;
+      }
+    } else {
+      nextActiveMeta = null;
+    }
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(
+      [STORE_STEMS, STORE_STEM_METAS, STORE_STEM_VERSIONS, STORE_STEM_VERSION_METAS],
+      'readwrite'
+    );
+    tx.objectStore(STORE_STEM_VERSIONS).delete(versionId);
+    tx.objectStore(STORE_STEM_VERSION_METAS).delete(versionId);
+
+    if (deletingActive) {
+      if (nextActiveRecord && nextActiveMeta) {
+        tx.objectStore(STORE_STEMS).put(nextActiveRecord);
+        tx.objectStore(STORE_STEM_METAS).put(nextActiveMeta);
+      } else {
+        tx.objectStore(STORE_STEMS).delete(trackId);
+        tx.objectStore(STORE_STEM_METAS).delete(trackId);
+      }
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  return { nextActiveMeta };
+}
+
 export async function getAllStemMetas(): Promise<TrackStemsMeta[]> {
   const db = await openDatabase();
-  const tx = db.transaction(STORE_STEMS, 'readonly');
-  const records = (await wrapRequest(tx.objectStore(STORE_STEMS).getAll())) as TrackStemsRecord[];
-  return records.map((r) => ({
-    trackId: r.trackId,
-    modelId: r.modelId,
-    modelName: r.modelName,
-    engineUsed: r.engineUsed,
-    duration: r.duration,
-    createdAt: r.createdAt,
-    vocalSizeBytes: r.vocalBlob?.size || 0,
-    instrumentalSizeBytes: r.instrumentalBlob?.size || 0,
-  }));
+  const readTx = db.transaction(STORE_STEM_METAS, 'readonly');
+  const existing = (await wrapRequest(
+    readTx.objectStore(STORE_STEM_METAS).getAll()
+  )) as TrackStemsMeta[];
+
+  let migrated = false;
+  try {
+    migrated = localStorage.getItem(STEM_METAS_MIGRATED_KEY) === '1';
+  } catch {
+    migrated = false;
+  }
+
+  if (existing.length > 0) {
+    if (!migrated) {
+      try {
+        localStorage.setItem(STEM_METAS_MIGRATED_KEY, '1');
+      } catch {
+        // ignore
+      }
+    }
+    return existing.map((m) => ({ ...m, versionId: ensureStemVersionId(m) }));
+  }
+
+  if (migrated) {
+    return existing;
+  }
+
+  // One-time cursor-based migration so legacy records never spike RAM with getAll()
+  const metas: TrackStemsMeta[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_STEMS, 'readonly');
+    const req = tx.objectStore(STORE_STEMS).openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        const rec = cursor.value as TrackStemsRecord;
+        if (rec && rec.trackId) {
+          metas.push(buildStemMeta(rec));
+        }
+        cursor.continue();
+      } else {
+        resolve();
+      }
+    };
+    req.onerror = () => reject(req.error);
+  });
+
+  if (metas.length > 0) {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction([STORE_STEM_METAS, STORE_STEM_VERSION_METAS], 'readwrite');
+      const store = tx.objectStore(STORE_STEM_METAS);
+      const vStore = tx.objectStore(STORE_STEM_VERSION_METAS);
+      for (const m of metas) {
+        store.put(m);
+        vStore.put(m);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  }
+
+  try {
+    localStorage.setItem(STEM_METAS_MIGRATED_KEY, '1');
+  } catch {
+    // ignore
+  }
+
+  return metas;
 }
 
 export async function deleteTrackStems(trackId: string): Promise<void> {
   const db = await openDatabase();
-  const tx = db.transaction(STORE_STEMS, 'readwrite');
-  await wrapRequest(tx.objectStore(STORE_STEMS).delete(trackId));
+  const versions = await getStemVersionMetasForTrack(trackId);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      [STORE_STEMS, STORE_STEM_METAS, STORE_STEM_VERSIONS, STORE_STEM_VERSION_METAS],
+      'readwrite'
+    );
+    tx.objectStore(STORE_STEMS).delete(trackId);
+    tx.objectStore(STORE_STEM_METAS).delete(trackId);
+    const svStore = tx.objectStore(STORE_STEM_VERSIONS);
+    const svmStore = tx.objectStore(STORE_STEM_VERSION_METAS);
+    for (const v of versions) {
+      if (v.versionId) {
+        svStore.delete(v.versionId);
+        svmStore.delete(v.versionId);
+      }
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 export async function getCachedModelBytes(modelId: string): Promise<ArrayBuffer | undefined> {
@@ -326,6 +688,14 @@ export const loadAudioSettings = async (): Promise<AudioDspSettings> => {
 
 export const saveAudioSettings = (s: AudioDspSettings) =>
   setSetting('audioSettings', normalizeAudioSettings(s));
+
+export const loadMusicLabSettings = async (): Promise<MusicLabSettings> => {
+  const raw = await getSetting<MusicLabSettings>('musicLabSettings', DEFAULT_MUSIC_LAB_SETTINGS);
+  return normalizeMusicLabSettings(raw);
+};
+
+export const saveMusicLabSettings = (s: MusicLabSettings) =>
+  setSetting('musicLabSettings', normalizeMusicLabSettings(s));
 
 const SAVED_AUDIO_PRESETS_KEY = 'savedAudioPresets';
 const ACTIVE_AUDIO_PRESET_ID_KEY = 'activeAudioPresetId';
@@ -479,13 +849,27 @@ export async function clearAllMusicData(): Promise<void> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(
-      [STORE_TRACKS, STORE_BLOBS, STORE_PLAYLISTS, STORE_STEMS, STORE_MVS, STORE_MV_BLOBS, STORE_SETTINGS],
+      [
+        STORE_TRACKS,
+        STORE_BLOBS,
+        STORE_PLAYLISTS,
+        STORE_STEMS,
+        STORE_STEM_METAS,
+        STORE_STEM_VERSIONS,
+        STORE_STEM_VERSION_METAS,
+        STORE_MVS,
+        STORE_MV_BLOBS,
+        STORE_SETTINGS,
+      ],
       'readwrite'
     );
     tx.objectStore(STORE_TRACKS).clear();
     tx.objectStore(STORE_BLOBS).clear();
     tx.objectStore(STORE_PLAYLISTS).clear();
     tx.objectStore(STORE_STEMS).clear();
+    tx.objectStore(STORE_STEM_METAS).clear();
+    tx.objectStore(STORE_STEM_VERSIONS).clear();
+    tx.objectStore(STORE_STEM_VERSION_METAS).clear();
     tx.objectStore(STORE_MVS).clear();
     tx.objectStore(STORE_MV_BLOBS).clear();
     tx.objectStore(STORE_SETTINGS).delete('pendingMvTimelines');
@@ -513,8 +897,18 @@ export async function clearPlaylistsStore(): Promise<void> {
 
 export async function clearStemsStore(): Promise<void> {
   const db = await openDatabase();
-  const tx = db.transaction(STORE_STEMS, 'readwrite');
-  await wrapRequest(tx.objectStore(STORE_STEMS).clear());
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      [STORE_STEMS, STORE_STEM_METAS, STORE_STEM_VERSIONS, STORE_STEM_VERSION_METAS],
+      'readwrite'
+    );
+    tx.objectStore(STORE_STEMS).clear();
+    tx.objectStore(STORE_STEM_METAS).clear();
+    tx.objectStore(STORE_STEM_VERSIONS).clear();
+    tx.objectStore(STORE_STEM_VERSION_METAS).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 export async function getAllAiTasks(): Promise<AiTaskRecord[]> {
@@ -1359,6 +1753,7 @@ export async function getDetailedStorageBreakdown(): Promise<StorageCategoryBrea
     exportCheckpoints,
     exportChunks,
     stems,
+    stemVersions,
     playlists,
     avatars,
     aiTasks,
@@ -1400,6 +1795,11 @@ export async function getDetailedStorageBreakdown(): Promise<StorageCategoryBrea
       .then((v) => v as MvExportChunkBatch[])
       .catch(() => [] as MvExportChunkBatch[]),
     wrapRequest(db.transaction(STORE_STEMS, 'readonly').objectStore(STORE_STEMS).getAll())
+      .then((v) => v as TrackStemsRecord[])
+      .catch(() => [] as TrackStemsRecord[]),
+    wrapRequest(
+      db.transaction(STORE_STEM_VERSIONS, 'readonly').objectStore(STORE_STEM_VERSIONS).getAll()
+    )
       .then((v) => v as TrackStemsRecord[])
       .catch(() => [] as TrackStemsRecord[]),
     wrapRequest(db.transaction(STORE_PLAYLISTS, 'readonly').objectStore(STORE_PLAYLISTS).getAll())
@@ -1519,15 +1919,25 @@ export async function getDetailedStorageBreakdown(): Promise<StorageCategoryBrea
   }
   mvExportItems.sort((a, b) => b.sizeBytes - a.sizeBytes);
 
-  // 4. AI Separated Stems
-  const stemItems: StorageSubItem[] = stems
+  // 4. AI Separated Stems (all preserved versions, deduplicated by versionId)
+  const mergedStemRecordsMap = new Map<string, TrackStemsRecord>();
+  for (const s of stemVersions) {
+    mergedStemRecordsMap.set(ensureStemVersionId(s), s);
+  }
+  for (const s of stems) {
+    const vid = ensureStemVersionId(s);
+    if (!mergedStemRecordsMap.has(vid)) {
+      mergedStemRecordsMap.set(vid, s);
+    }
+  }
+  const stemItems: StorageSubItem[] = Array.from(mergedStemRecordsMap.values())
     .map((s) => {
       const t = trackById.get(s.trackId);
       const bytes = (s.vocalBlob?.size || 0) + (s.instrumentalBlob?.size || 0);
       return {
-        id: s.trackId,
+        id: ensureStemVersionId(s),
         label: t ? `${t.title}` : `音轨 ${s.trackId.slice(0, 8)}`,
-        meta: `${t?.artist || '未知艺人'} · 人声 + 伴奏 (${s.modelName || 'AI 分离'})`,
+        meta: `${t?.artist || '未知艺人'} · ${s.modelName || 'AI 分离'}`,
         sizeBytes: bytes,
         kind: 'stem',
       };

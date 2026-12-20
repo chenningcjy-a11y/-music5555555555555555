@@ -321,16 +321,16 @@ async function fetchDirectLrclibQuery(url: string): Promise<{
 
 function sortOnlineLyrics(list: OnlineLyricResult[], targetTitle: string): OnlineLyricResult[] {
   const normTarget = targetTitle.toLowerCase().trim();
-  return [...list].sort((a, b) => {
-    if (a.hasNativeTranslation && !b.hasNativeTranslation) return -1;
-    if (!a.hasNativeTranslation && b.hasNativeTranslation) return 1;
-    if (a.syncedLyrics && !b.syncedLyrics) return -1;
-    if (!a.syncedLyrics && b.syncedLyrics) return 1;
-    const aExact = a.trackName.toLowerCase().trim() === normTarget ? 1 : 0;
-    const bExact = b.trackName.toLowerCase().trim() === normTarget ? 1 : 0;
-    if (aExact !== bExact) return bExact - aExact;
-    return 0;
-  });
+  const score = (item: OnlineLyricResult) => {
+    const it = item.trackName.toLowerCase().trim();
+    let s = 0;
+    if (normTarget && it === normTarget) s += 80;
+    else if (normTarget && it.includes(normTarget)) s += 35;
+    if (item.syncedLyrics) s += 35;
+    if (item.hasNativeTranslation) s += 25;
+    return s;
+  };
+  return [...list].sort((a, b) => score(b) - score(a));
 }
 
 function deduplicateLyrics(list: OnlineLyricResult[]): OnlineLyricResult[] {
@@ -378,7 +378,7 @@ export async function searchOnlineLyrics(
     });
     const apiData = await parseJsonSafely<OnlineLyricResult[]>(apiRes);
     if (Array.isArray(apiData) && apiData.length > 0) {
-      return sortOnlineLyrics(deduplicateLyrics(apiData), cleanTitle);
+      return deduplicateLyrics(apiData);
     }
   } catch {
     // Backend unavailable, fall through

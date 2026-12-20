@@ -13,7 +13,10 @@ interface DynamicBackgroundProps {
   glowIntensity: number;
   animationIntensity?: AnimationIntensity;
   reducedMotion?: boolean;
+  showBlobs?: boolean;
+  showRipples?: boolean;
   isFullscreen?: boolean;
+  paused?: boolean;
 }
 
 function lerpRgb(
@@ -50,7 +53,10 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
   glowIntensity,
   animationIntensity = 'balanced',
   reducedMotion = false,
+  showBlobs = true,
+  showRipples = true,
   isFullscreen = false,
+  paused = false,
 }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const blob0Ref = useRef<HTMLDivElement | null>(null);
@@ -66,7 +72,10 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
     glowIntensity,
     animationIntensity,
     reducedMotion,
+    showBlobs,
+    showRipples,
     isFullscreen,
+    paused,
   });
   propsRef.current = {
     palette,
@@ -75,7 +84,10 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
     glowIntensity,
     animationIntensity,
     reducedMotion,
+    showBlobs,
+    showRipples,
     isFullscreen,
+    paused,
   };
 
   // Track current interpolated colors across palette updates (1.5s smooth transition)
@@ -113,7 +125,7 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
   useEffect(() => {
     resizeCanvasRef.current?.();
     wakeLoopRef.current?.();
-  }, [isPlaying, dynamicGlow, glowIntensity, animationIntensity, reducedMotion, isFullscreen]);
+  }, [isPlaying, dynamicGlow, glowIntensity, animationIntensity, reducedMotion, showBlobs, showRipples, isFullscreen, paused]);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -328,7 +340,10 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
         glowIntensity: glowPct,
         animationIntensity: animMode,
         reducedMotion: userReducedMotion,
+        showBlobs: blobsEnabled,
+        showRipples: ripplesEnabled,
         isFullscreen: fullscreenMode,
+        paused: isPausedByCover,
       } = propsRef.current;
 
       const reduceMotion = Boolean(userReducedMotion || systemReducedMotion);
@@ -355,6 +370,15 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
         }
       }
 
+      // When fully covered by fullscreen MV video or both layers are off, stop rAF completely to free GPU
+      if ((isPausedByCover || (!blobsEnabled && !ripplesEnabled)) && !tr.active) {
+        if (!ripplesEnabled && ctx && canvas) {
+          ctx.clearRect(0, 0, canvasW, canvasH);
+        }
+        rafId = 0;
+        return;
+      }
+
       const intensityScale = Math.max(0.22, Math.min(1.15, (glowPct / 100) * 1.05));
       const fullscreenBoost = fullscreenMode ? 1.1 : 1.0;
 
@@ -368,9 +392,9 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
         return;
       }
 
-      // Frame pacing keeps GPU cool on Android tablets & avoids backdrop-blur compositor tearing
+      // Frame pacing keeps GPU cool & avoids backdrop-blur compositor tearing over HD video
       const minIntervalMs =
-        animMode === 'low' ? 48 : animMode === 'high' ? 22 : 33;
+        animMode === 'low' ? 64 : animMode === 'high' ? 28 : 42;
       if (now - lastDrawNow < minIntervalMs) {
         rafId = requestAnimationFrame(tick);
         return;
@@ -405,7 +429,7 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
 
       // Layer 2: GPU-accelerated transform3d & opacity for 4 slow-moving liquid blobs
       // Periods span 23s ~ 39s with irrational combinations for organic non-mechanical flow
-      const b0 = blob0Ref.current;
+      const b0 = blobsEnabled ? blob0Ref.current : null;
       if (b0) {
         const x =
           -14 +
@@ -438,7 +462,7 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
         b0.style.opacity = String(Math.min(0.66, op).toFixed(3));
       }
 
-      const b1 = blob1Ref.current;
+      const b1 = blobsEnabled ? blob1Ref.current : null;
       if (b1) {
         const x =
           14 +
@@ -471,7 +495,7 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
         b1.style.opacity = String(Math.min(0.62, op).toFixed(3));
       }
 
-      const b2 = blob2Ref.current;
+      const b2 = blobsEnabled ? blob2Ref.current : null;
       if (b2) {
         const x =
           Math.sin(t * ((Math.PI * 2) / 38.1) + 1.1) * (15 + smoothBass * 3) +
@@ -502,7 +526,7 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
         b2.style.opacity = String(Math.min(0.48, op).toFixed(3));
       }
 
-      const b3 = blob3Ref.current;
+      const b3 = blobsEnabled ? blob3Ref.current : null;
       if (b3) {
         const x =
           -4 +
@@ -533,15 +557,19 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
       }
 
       // Layer 3: Subtle translucent water-surface ripples & soft caustic light
-      drawWaterRipples(
-        t,
-        smoothBass,
-        smoothMid,
-        smoothVol,
-        tr.current,
-        intensityScale,
-        fullscreenBoost
-      );
+      if (ripplesEnabled) {
+        drawWaterRipples(
+          t,
+          smoothBass,
+          smoothMid,
+          smoothVol,
+          tr.current,
+          intensityScale,
+          fullscreenBoost
+        );
+      } else if (ctx && canvas) {
+        ctx.clearRect(0, 0, canvasW, canvasH);
+      }
 
       // Sleep rAF when paused and audio/color envelopes have smoothly settled to eliminate idle flicker
       const settled =
@@ -616,7 +644,10 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
       />
 
       {/* Layer 2: Slow-Moving Multi-Color Liquid Silk Gradient Blobs (GPU transform3d + opacity) */}
-      <div className="absolute inset-0 overflow-hidden">
+      <div
+        className="absolute inset-0 overflow-hidden"
+        style={showBlobs ? undefined : { display: 'none' }}
+      >
         <div
           ref={blob0Ref}
           className="absolute -top-[24%] -left-[18%] w-[92vmax] h-[92vmax] will-change-transform"
@@ -670,6 +701,7 @@ export const DynamicBackground: React.FC<DynamicBackgroundProps> = React.memo(({
       <canvas
         ref={rippleCanvasRef}
         className="absolute inset-0 w-full h-full block pointer-events-none"
+        style={showRipples ? undefined : { display: 'none' }}
       />
 
       {/* Contrast & Depth Vignette Scrim */}

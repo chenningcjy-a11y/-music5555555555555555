@@ -7,7 +7,12 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { getPresetRefineDefaults, MDX_MODEL_CONFIG } from '../audio/mdxDsp';
+import {
+  DEFAULT_MDX_MODEL_ID,
+  getMdxModelDescriptor,
+  getPresetRefineDefaults,
+  normalizeBuiltInMdxModelId,
+} from '../audio/mdxDsp';
 import { fetchProviders, inferClientModelCapabilities } from '../services/ai';
 import {
   cancelServerStemJobApi,
@@ -61,6 +66,7 @@ import {
 } from '../types/ai';
 import {
   AnimationIntensity,
+  BuiltInMdxModelId,
   FontPresetId,
   SeparationEngineMode,
   StemSeparationQuality,
@@ -255,6 +261,7 @@ interface TaskCenterContextValue {
       serviceId?: string;
       aiProviderId?: string;
       qualityPreset?: StemSeparationQuality;
+      mdxModelId?: BuiltInMdxModelId;
     }
   ) => Promise<string>;
   enqueueMvExportTask: (params: EnqueueMvExportParams) => Promise<string>;
@@ -395,18 +402,27 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const updateTask = useCallback(
-    (taskId: string, patch: Partial<AiTaskRecord>, logStage?: string) => {
-      upsertTaskState(taskId, (item) => ({
-        ...item,
-        ...patch,
-        stageLogs: logStage
-          ? appendStageLog(
-              item.stageLogs,
-              logStage,
-              patch.resultSummary || patch.stageLabel
-            )
-          : item.stageLogs,
-      }));
+    (
+      taskId: string,
+      patch: Partial<AiTaskRecord>,
+      logStage?: string,
+      persist = true
+    ) => {
+      upsertTaskState(
+        taskId,
+        (item) => ({
+          ...item,
+          ...patch,
+          stageLogs: logStage
+            ? appendStageLog(
+                item.stageLogs,
+                logStage,
+                patch.resultSummary || patch.stageLabel
+              )
+            : item.stageLogs,
+        }),
+        persist
+      );
     },
     [upsertTaskState]
   );
@@ -442,6 +458,144 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
     [upsertTaskState]
   );
 
+  const syncCompletedServerJobToLocal = useCallback(
+    async (params: {
+      taskId: string;
+      jobId: string;
+      job: ServerStemJobDto;
+      sourceTrackId: string;
+      sourceTrackTitle: string;
+      durationSec: number;
+      refineOptions?: StemSeparationRefineOptions;
+      signal: AbortSignal;
+      fromReconcile?: boolean;
+    }) => {
+      const {
+        taskId,
+        jobId,
+        job,
+        sourceTrackId,
+        sourceTrackTitle,
+        durationSec,
+        refineOptions,
+        signal,
+        fromReconcile,
+      } = params;
+
+      const expectedTotal =
+        (job.vocalSizeBytes || 0) + (job.instrumentalSizeBytes || 0);
+      updateTask(taskId, {
+        status: 'running',
+        progress: 94,
+        stageLabel:
+          expectedTotal > 0
+            ? `正在下载人声与伴奏音轨 (0% · 0 B / ${formatFileSize(expectedTotal)})`
+            : '正在从服务器下载人声与伴奏音轨…',
+        stepLabel: job.stepLabel,
+        currentChunk: job.currentChunk,
+        totalChunks: job.totalChunks,
+        estimatedRemainingSec: expectedTotal > 0 ? Math.max(2, Math.ceil(expectedTotal / (2 * 1024 * 1024))) : 5,
+      });
+
+      const effectiveRefine = refineOptions || job.refineOptions;
+      let lastDownloadPersistAt = 0;
+      const record = await downloadServerStemsAndSave({
+        jobId,
+        trackId: sourceTrackId,
+        duration: durationSec,
+        vocalSizeBytes: job.vocalSizeBytes,
+        instrumentalSizeBytes: job.instrumentalSizeBytes,
+        refineOptions: effectiveRefine,
+        mdxModelId: job.mdxModelId || effectiveRefine?.mdxModelId,
+        mdxModelName: job.mdxModelName,
+        signal,
+        onDownloadProgress: ({
+          phase,
+          downloadedBytes,
+          totalBytes,
+          speedBytesPerSec,
+        }) => {
+          if (phase === 'saving') {
+            updateTask(taskId, {
+              status: 'running',
+              progress: 98,
+              estimatedRemainingSec: 1,
+              stageLabel: `正在写入浏览器本地曲库缓存 (${formatFileSize(totalBytes)})…`,
+            });
+            return;
+          }
+          const pct =
+            totalBytes > 0
+              ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
+              : 0;
+          const speedLabel =
+            speedBytesPerSec && speedBytesPerSec > 1024
+              ? ` · ${formatFileSize(speedBytesPerSec)}/s`
+              : '';
+          const etaSec =
+            speedBytesPerSec &&
+            speedBytesPerSec > 1024 &&
+            totalBytes > downloadedBytes
+              ? Math.max(1, Math.ceil((totalBytes - downloadedBytes) / speedBytesPerSec))
+              : null;
+
+          const now = Date.now();
+          const shouldPersist = pct >= 100 || now - lastDownloadPersistAt >= 2500;
+          if (shouldPersist) lastDownloadPersistAt = now;
+
+          updateTask(
+            taskId,
+            {
+              status: 'running',
+              progress: Math.max(94, Math.min(98, Math.round(94 + (pct / 100) * 4))),
+              estimatedRemainingSec: etaSec,
+              stageLabel:
+                totalBytes > 0
+                  ? `正在下载人声与伴奏音轨 (${pct}% · ${formatFileSize(downloadedBytes)} / ${formatFileSize(totalBytes)}${speedLabel})`
+                  : `正在下载人声与伴奏音轨 (${formatFileSize(downloadedBytes)}${speedLabel})…`,
+            },
+            undefined,
+            shouldPersist
+          );
+        },
+      });
+
+      updateTask(taskId, {
+        status: 'running',
+        progress: 99,
+        estimatedRemainingSec: 1,
+        stageLabel: '正在预解码音轨到播放器引擎…',
+      });
+
+      await refreshStemMetas(sourceTrackId, !fromReconcile);
+
+      const stemMeta = {
+        trackId: sourceTrackId,
+        modelId: record.modelId,
+        modelName: record.modelName,
+        engineUsed: record.engineUsed,
+        duration: record.duration,
+        createdAt: record.createdAt,
+        vocalSizeBytes: record.vocalBlob.size,
+        instrumentalSizeBytes: record.instrumentalBlob.size,
+        qualityPreset: record.qualityPreset,
+        aiAdvisorSummary: record.aiAdvisorSummary,
+      };
+
+      finishTask(taskId, 'completed', {
+        stageLabel: fromReconcile
+          ? '人声与伴奏分离完成（后台已完成并恢复结果）'
+          : '人声与伴奏分离完成',
+        resultSummary: `已生成「${sourceTrackTitle}」的独立人声与伴奏音轨 (${record.modelName})`,
+        stemMeta,
+      });
+      if (!fromReconcile) {
+        showToast(`「${sourceTrackTitle}」人声与伴奏分离完成`);
+      }
+    },
+    [finishTask, refreshStemMetas, showToast, updateTask]
+  );
+
   const pollServerJobUntilTerminal = useCallback(
     async (
       taskId: string,
@@ -449,7 +603,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
       sourceTrackId: string,
       sourceTrackTitle: string,
       durationSec: number,
-      refineOptions?: StemSeparationRefineOptions
+      refineOptions?: StemSeparationRefineOptions,
+      options?: { rethrowOnLostServerJob?: boolean }
     ) => {
       const ctrl = new AbortController();
       runnersRef.current.set(taskId, {
@@ -458,22 +613,67 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
       });
 
       let consecutiveErrors = 0;
+      let consecutive404 = 0;
+      let lastPersistedAt = 0;
+      let lastPersistedSig = '';
+      const MAX_TRANSIENT_ERRORS = 8;
+      const MAX_404_RETRIES = 3;
 
-      try {
-        while (!ctrl.signal.aborted) {
+      while (!ctrl.signal.aborted) {
+        try {
           const res = await fetchServerStemJobStatus(jobId, ctrl.signal);
           if (ctrl.signal.aborted) return;
 
-          if (res.statusCode === 404 || !res.job) {
+          if (!res.job) {
+            if (res.statusCode === 404) {
+              consecutive404++;
+              if (consecutive404 < MAX_404_RETRIES) {
+                await new Promise((r) => setTimeout(r, 1200));
+                continue;
+              }
+              const lostErrMsg =
+                res.error || '服务端任务已过期或服务重启导致中断，可点击重试重新执行。';
+              if (options?.rethrowOnLostServerJob) {
+                const err = new Error(lostErrMsg);
+                err.name = 'ServerJobLostError';
+                throw err;
+              }
+              finishTask(taskId, 'interrupted', {
+                stageLabel: '服务端任务记录不存在或已过期',
+                errorMessage: lostErrMsg,
+              });
+              return;
+            }
+
+            // Transient server errors (503 Service Unavailable, 502, 504, 429, 500, etc.)
+            consecutive404 = 0;
+            consecutiveErrors++;
+            if (consecutiveErrors < MAX_TRANSIENT_ERRORS) {
+              updateTask(taskId, {
+                status: 'running',
+                stageLabel: `服务端短暂忙碌，正在自动重连查询进度 (${consecutiveErrors}/${MAX_TRANSIENT_ERRORS} · HTTP ${res.statusCode})`,
+              });
+              const waitMs = Math.min(5000, 1200 * consecutiveErrors);
+              await new Promise((r) => setTimeout(r, waitMs));
+              continue;
+            }
+
+            const errMsg =
+              res.error || `查询服务端任务状态失败 (HTTP ${res.statusCode})`;
+            if (options?.rethrowOnLostServerJob) {
+              const err = new Error(errMsg);
+              err.name = 'ServerJobLostError';
+              throw err;
+            }
             finishTask(taskId, 'interrupted', {
-              stageLabel: '服务端任务记录不存在或已过期',
-              errorMessage:
-                res.error || '服务端任务已过期或服务重启导致中断，可点击重试重新执行。',
+              stageLabel: '无法连接服务端任务状态接口',
+              errorMessage: errMsg,
             });
             return;
           }
 
           consecutiveErrors = 0;
+          consecutive404 = 0;
           const job = res.job;
           const mappedStatus = mapServerStatusToTaskStatus(job.status);
 
@@ -520,75 +720,82 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           }
 
           if (job.status === 'completed') {
-            updateTask(taskId, {
-              status: 'running',
-              progress: 97,
-              stageLabel: '正在同步人声与伴奏音轨至本地曲库缓存',
-              stepLabel: job.stepLabel,
-              currentChunk: job.currentChunk,
-              totalChunks: job.totalChunks,
-              estimatedRemainingSec: 1,
-            });
-
-            const effectiveRefine = refineOptions || job.refineOptions;
-            const record = await downloadServerStemsAndSave({
+            await syncCompletedServerJobToLocal({
+              taskId,
               jobId,
-              trackId: sourceTrackId,
-              duration: durationSec,
-              refineOptions: effectiveRefine,
+              job,
+              sourceTrackId,
+              sourceTrackTitle,
+              durationSec,
+              refineOptions,
               signal: ctrl.signal,
             });
-
-            await refreshStemMetas(sourceTrackId, true);
-
-            const stemMeta = {
-              trackId: sourceTrackId,
-              modelId: record.modelId,
-              modelName: record.modelName,
-              engineUsed: record.engineUsed,
-              duration: record.duration,
-              createdAt: record.createdAt,
-              vocalSizeBytes: record.vocalBlob.size,
-              instrumentalSizeBytes: record.instrumentalBlob.size,
-              qualityPreset: record.qualityPreset,
-              aiAdvisorSummary: record.aiAdvisorSummary,
-            };
-
-            finishTask(taskId, 'completed', {
-              stageLabel: '人声与伴奏分离完成',
-              resultSummary: `已生成「${sourceTrackTitle}」的独立人声与伴奏音轨 (${record.modelName})`,
-              stemMeta,
-            });
-            showToast(`「${sourceTrackTitle}」人声与伴奏分离完成`);
             return;
           }
 
-          updateTask(taskId, {
-            status: mappedStatus,
-            progress: Math.min(96, Math.max(0, job.progress)),
-            stageLabel: job.stageLabel,
-            stepLabel: job.stepLabel,
-            currentChunk: job.currentChunk,
-            totalChunks: job.totalChunks,
-            estimatedRemainingSec: job.estimatedRemainingSec,
-          });
+          const progressVal = Math.min(
+            96,
+            Math.max(
+              job.status === 'queued' || job.status === 'downloading-model' ? 8 : 0,
+              job.progress
+            )
+          );
+          const nowMs = Date.now();
+          const sig = `${mappedStatus}|${job.stageLabel}|${job.currentChunk ?? ''}|${job.totalChunks ?? ''}`;
+          const shouldPersist = sig !== lastPersistedSig || nowMs - lastPersistedAt >= 2800;
+          if (shouldPersist) {
+            lastPersistedSig = sig;
+            lastPersistedAt = nowMs;
+          }
 
-          await new Promise((r) => setTimeout(r, 1000));
-        }
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return;
-        }
-        consecutiveErrors++;
-        if (consecutiveErrors >= 4) {
-          finishTask(taskId, 'interrupted', {
-            stageLabel: '无法连接服务端任务状态接口',
-            errorMessage: err instanceof Error ? err.message : '网络中断，请稍后重试',
+          updateTask(
+            taskId,
+            {
+              status: mappedStatus,
+              progress: progressVal,
+              stageLabel: job.stageLabel,
+              stepLabel: job.stepLabel,
+              currentChunk: job.currentChunk,
+              totalChunks: job.totalChunks,
+              estimatedRemainingSec: job.estimatedRemainingSec,
+            },
+            undefined,
+            shouldPersist
+          );
+
+          await new Promise((r) => setTimeout(r, 1500));
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+          if (err instanceof Error && err.name === 'ServerJobLostError') {
+            throw err;
+          }
+          consecutiveErrors++;
+          if (consecutiveErrors >= MAX_TRANSIENT_ERRORS) {
+            const errMsg = err instanceof Error ? err.message : '网络中断，请稍后重试';
+            if (options?.rethrowOnLostServerJob) {
+              const wrapped = new Error(errMsg);
+              wrapped.name = 'ServerJobLostError';
+              throw wrapped;
+            }
+            finishTask(taskId, 'interrupted', {
+              stageLabel: '无法连接服务端任务状态接口',
+              errorMessage: errMsg,
+            });
+            return;
+          }
+          updateTask(taskId, {
+            status: 'running',
+            stageLabel: `网络连接波动，正在自动重试 (${consecutiveErrors}/${MAX_TRANSIENT_ERRORS})`,
           });
+          await new Promise((r) =>
+            setTimeout(r, Math.min(5000, 1200 * consecutiveErrors))
+          );
         }
       }
     },
-    [finishTask, refreshStemMetas, showToast, updateTask]
+    [finishTask, syncCompletedServerJobToLocal, updateTask]
   );
 
   const pumpLocalWorkerQueue = useCallback(() => {
@@ -606,7 +813,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
     async (
       taskId: string,
       track: TrackMetadata,
-      refineOptions?: StemSeparationRefineOptions
+      refineOptions?: StemSeparationRefineOptions,
+      options?: { rethrowBeforeJobCreated?: boolean }
     ) => {
       const ctrl = new AbortController();
       runnersRef.current.set(taskId, {
@@ -614,13 +822,14 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         abortController: ctrl,
       });
 
+      let serverJobCreated = false;
       try {
         updateTask(
           taskId,
           {
             status: 'running',
-            progress: 8,
-            stageLabel: '正在读取曲目音频并上传至服务端后台队列',
+            progress: 1,
+            stageLabel: '正在读取曲目音频准备分段上传至服务器',
             engineLabel: refineOptions?.aiProviderName
               ? `${refineOptions.aiProviderName} 协同 · 服务端 ONNX Runtime`
               : '服务端 ONNX Runtime (后台持久化队列)',
@@ -633,13 +842,46 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           throw new Error('本地曲库中未找到该曲目的音频数据');
         }
 
+        let lastUploadPersistAt = 0;
         const job = await submitServerStemJob({
           taskId,
           track,
           audioBlob,
           refineOptions,
           signal: ctrl.signal,
+          onUploadProgress: ({
+            sentBytes,
+            totalBytes,
+            chunkIndex,
+            totalChunks,
+            speedBytesPerSec,
+          }) => {
+            const pct = Math.min(100, Math.round((sentBytes / Math.max(1, totalBytes)) * 100));
+            const taskProgress = Math.max(1, Math.min(8, Math.round(1 + (pct / 100) * 7)));
+            const speedLabel =
+              speedBytesPerSec && speedBytesPerSec > 1024
+                ? ` · ${formatFileSize(speedBytesPerSec)}/s`
+                : '';
+            const now = Date.now();
+            const shouldPersist = pct >= 100 || now - lastUploadPersistAt >= 2000;
+            if (shouldPersist) lastUploadPersistAt = now;
+
+            updateTask(
+              taskId,
+              {
+                status: 'running',
+                progress: taskProgress,
+                stageLabel:
+                  totalChunks > 1
+                    ? `正在上传音频至服务器 (${pct}% · ${formatFileSize(sentBytes)} / ${formatFileSize(totalBytes)} · 分片 ${chunkIndex}/${totalChunks}${speedLabel})`
+                    : `正在上传音频至服务器 (${pct}% · ${formatFileSize(sentBytes)} / ${formatFileSize(totalBytes)}${speedLabel})`,
+              },
+              undefined,
+              shouldPersist
+            );
+          },
         });
+        serverJobCreated = true;
 
         // Respect if user cancelled right during upload
         const runner = runnersRef.current.get(taskId);
@@ -653,8 +895,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           {
             backendJobId: job.id,
             status: mapServerStatusToTaskStatus(job.status),
-            progress: job.progress,
-            stageLabel: job.stageLabel,
+            progress: Math.max(8, job.progress),
+            stageLabel: job.stageLabel || '音频上传完成，正在启动服务端分离引擎…',
             estimatedRemainingSec: job.estimatedRemainingSec,
           },
           `服务端已接收任务 (Job: ${job.id.slice(0, 8)})`
@@ -666,7 +908,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           track.id,
           track.title,
           track.duration,
-          refineOptions
+          refineOptions,
+          { rethrowOnLostServerJob: options?.rethrowBeforeJobCreated }
         );
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
@@ -674,12 +917,19 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             stageLabel: '任务已取消',
             errorMessage: '用户取消任务',
           });
-        } else {
-          finishTask(taskId, 'error', {
-            stageLabel: '服务端音源分离失败',
-            errorMessage: err instanceof Error ? err.message : '提交或执行分离失败',
-          });
+          return;
         }
+        if (
+          options?.rethrowBeforeJobCreated &&
+          (!serverJobCreated ||
+            (err instanceof Error && err.name === 'ServerJobLostError'))
+        ) {
+          throw err;
+        }
+        finishTask(taskId, 'error', {
+          stageLabel: '服务端音源分离失败',
+          errorMessage: err instanceof Error ? err.message : '提交或执行分离失败',
+        });
       }
     },
     [finishTask, pollServerJobUntilTerminal, updateTask]
@@ -769,20 +1019,25 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
                 const instrumentalBlob = new Blob([data.instrumentalWavBuffer], {
                   type: 'audio/wav',
                 });
+                const completedDescriptor = getMdxModelDescriptor(
+                  data.mdxModelId || refineOptions?.mdxModelId
+                );
+                const baseModelName = data.mdxModelName || completedDescriptor.name;
                 const resolvedModelName = refineOptions?.aiProviderName
-                  ? `${refineOptions.aiProviderName} 协同 + ${MDX_MODEL_CONFIG.name}`
-                  : MDX_MODEL_CONFIG.name;
+                  ? `${refineOptions.aiProviderName} 协同 + ${baseModelName}`
+                  : baseModelName;
                 const record: TrackStemsRecord = {
                   trackId: track.id,
                   vocalBlob,
                   instrumentalBlob,
-                  modelId: MDX_MODEL_CONFIG.id,
+                  modelId: completedDescriptor.id,
                   modelName: resolvedModelName,
                   engineUsed: data.engineUsed,
                   duration: data.duration,
                   createdAt: Date.now(),
                   qualityPreset: refineOptions?.qualityPreset,
                   aiAdvisorSummary: refineOptions?.aiAdvisorSummary,
+                  refineOptions,
                 };
                 await saveTrackStems(record);
                 await refreshStemMetas(track.id, true);
@@ -791,6 +1046,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
                   stageLabel: '本地 AI 音源分离完成',
                   resultSummary: `已生成「${track.title}」的独立人声与伴奏音轨 (${resolvedModelName})`,
                   stemMeta: {
+                    versionId: record.versionId,
                     trackId: track.id,
                     modelId: record.modelId,
                     modelName: record.modelName,
@@ -801,6 +1057,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
                     instrumentalSizeBytes: instrumentalBlob.size,
                     qualityPreset: record.qualityPreset,
                     aiAdvisorSummary: record.aiAdvisorSummary,
+                    refineOptions: record.refineOptions,
                   },
                 });
                 showToast(`「${track.title}」人声与伴奏分离完成`);
@@ -944,6 +1201,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
       serviceKind: 'builtin-mdx' | 'custom-ai-hybrid' | 'remote-demucs-http' | 'none';
       aiProviderId?: string;
       qualityPreset: StemSeparationQuality;
+      mdxModelId?: BuiltInMdxModelId;
     }) => {
       const {
         taskId,
@@ -955,6 +1213,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         serviceKind,
         aiProviderId,
         qualityPreset,
+        mdxModelId,
       } = params;
 
       if (resolvedBackend === 'remote-demucs-http') {
@@ -962,7 +1221,12 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         return;
       }
 
-      let refineOptions: StemSeparationRefineOptions = getPresetRefineDefaults(qualityPreset);
+      const chosenModelId = normalizeBuiltInMdxModelId(mdxModelId || DEFAULT_MDX_MODEL_ID);
+      const chosenDescriptor = getMdxModelDescriptor(chosenModelId);
+      let refineOptions: StemSeparationRefineOptions = {
+        ...getPresetRefineDefaults(qualityPreset),
+        mdxModelId: chosenModelId,
+      };
       const useAiAdvisor =
         serviceKind === 'custom-ai-hybrid' || Boolean(aiProviderId);
 
@@ -1025,15 +1289,18 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             return;
           }
 
-          refineOptions = plan.refineOptions;
+          refineOptions = {
+            ...plan.refineOptions,
+            mdxModelId: chosenModelId,
+          };
           updateTask(
             taskId,
             {
               providerName: `${plan.providerName} · 协同`,
-              modelName: `${plan.providerName} 协同 + ${MDX_MODEL_CONFIG.name}`,
+              modelName: `${plan.providerName} 协同 + ${chosenDescriptor.name}`,
               stageLabel: `已应用 ${plan.providerName} 声学分离策略，正在进入分离推理…`,
             },
-            `AI 声学分离策略已生成 (${plan.modelUsed || plan.providerName})`,
+            `AI 声学分离策略已生成 (${plan.modelUsed || plan.providerName})`
           );
         } catch (err) {
           if (
@@ -1049,6 +1316,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           const reason = err instanceof Error ? err.message : 'AI 接口调用异常';
           refineOptions = {
             ...getPresetRefineDefaults(qualityPreset),
+            mdxModelId: chosenModelId,
             aiAdvisorSummary: `AI 策略规划未响应（${reason}），已自动切换为「${qualityPreset}」精细自适应声学参数`,
           };
           updateTask(
@@ -1068,6 +1336,30 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           effectiveMode === 'auto',
           refineOptions
         );
+      } else if (effectiveMode === 'auto') {
+        try {
+          await launchServerStemExecution(taskId, track, refineOptions, {
+            rethrowBeforeJobCreated: true,
+          });
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+          const reason = err instanceof Error ? err.message : '服务端上传连接异常';
+          updateTask(
+            taskId,
+            {
+              status: 'running',
+              progress: 4,
+              stageLabel: '服务端上传受限，已自动切换为本地离线 AI 分离',
+              engineLabel: refineOptions?.aiProviderName
+                ? `${refineOptions.aiProviderName} 协同 · 本地 Web Worker`
+                : '本地 Web Worker (独立线程)',
+            },
+            `服务端上传失败 (${reason})，自动切换至本地 Web Worker 离线分离`
+          );
+          launchLocalWorkerStemExecution(taskId, track, false, refineOptions);
+        }
       } else {
         await launchServerStemExecution(taskId, track, refineOptions);
       }
@@ -1089,6 +1381,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         serviceId?: string;
         aiProviderId?: string;
         qualityPreset?: StemSeparationQuality;
+        mdxModelId?: BuiltInMdxModelId;
       }
     ): Promise<string> => {
       const effectiveMode = options?.engineMode || separationEngineMode;
@@ -1111,6 +1404,10 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         preflight.qualityPreset ||
         (preflight.serviceKind === 'custom-ai-hybrid' ? 'ultra-clean' : 'balanced');
       const effectiveAiProviderId = options?.aiProviderId ?? preflight.aiProviderId;
+      const effectiveMdxModelId = normalizeBuiltInMdxModelId(
+        options?.mdxModelId || DEFAULT_MDX_MODEL_ID
+      );
+      const modelDescriptor = getMdxModelDescriptor(effectiveMdxModelId);
 
       const now = Date.now();
       const taskId = makeTaskId();
@@ -1123,8 +1420,8 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           preflight.serviceKind === 'remote-demucs-http'
             ? preflight.serviceName
             : preflight.serviceKind === 'custom-ai-hybrid'
-            ? `自定义 AI 协同 + ${MDX_MODEL_CONFIG.name}`
-            : MDX_MODEL_CONFIG.name,
+            ? `自定义 AI 协同 + ${modelDescriptor.name}`
+            : modelDescriptor.name,
         sourceTrackId: track.id,
         sourceTrackTitle: track.title,
         sourceTrackArtist: track.artist,
@@ -1163,7 +1460,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           {
             timestamp: now,
             stage: '创建独立音源分离任务',
-            detail: `${track.title} — ${track.artist} (${preflight.format} · 策略 ${effectiveQuality})`,
+            detail: `${track.title} — ${track.artist} (${preflight.format} · 模型 ${modelDescriptor.shortLabel} · 策略 ${effectiveQuality})`,
           },
         ],
         replayPayload: {
@@ -1173,6 +1470,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           serviceId: preflight.serviceId,
           aiProviderId: effectiveAiProviderId,
           qualityPreset: effectiveQuality,
+          mdxModelId: effectiveMdxModelId,
         },
       };
 
@@ -1189,6 +1487,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         serviceKind: preflight.serviceKind,
         aiProviderId: effectiveAiProviderId,
         qualityPreset: effectiveQuality,
+        mdxModelId: effectiveMdxModelId,
       });
 
       showToast(`已为「${track.title}」创建独立分离任务`);
@@ -2166,6 +2465,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
           serviceKind: preflight.serviceKind,
           aiProviderId: replayAiProviderId ?? preflight.aiProviderId,
           qualityPreset: effectiveQuality,
+          mdxModelId: task.replayPayload?.mdxModelId,
         });
         return;
       }
@@ -2203,7 +2503,11 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
     async (taskId: string) => {
       const task = tasksRef.current.find((t) => t.id === taskId);
       if (!task?.sourceTrackId) return;
-      await removeTrackStems(task.sourceTrackId);
+      if (task.stemMeta?.versionId) {
+        await removeTrackStems(task.sourceTrackId, task.stemMeta.versionId);
+      } else {
+        await removeTrackStems(task.sourceTrackId);
+      }
       if (task.backendJobId) {
         void deleteServerStemJobApi(task.backendJobId);
       }
@@ -2211,7 +2515,7 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
         taskId,
         {
           stemMeta: undefined,
-          resultSummary: '分离音轨缓存已被用户清理（原始歌曲保留）',
+          resultSummary: '该条分离音轨缓存已被用户清理（原始歌曲及其他分离版本保留）',
         },
         '清理分离结果音轨'
       );
@@ -2371,45 +2675,52 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
             error: '无法连接服务端',
           }));
 
-          if (res.statusCode === 404 || !res.job) {
-            finishTask(task.id, 'interrupted', {
-              stageLabel: '服务端任务已中断或过期',
-              errorMessage:
-                '页面恢复时未能找到对应的服务端分离任务（可能服务已重启或已过期），可点击重试重新执行。',
-            });
+          if (!res.job) {
+            if (res.statusCode === 404) {
+              finishTask(task.id, 'interrupted', {
+                stageLabel: '服务端任务已中断或过期',
+                errorMessage:
+                  '页面恢复时未能找到对应的服务端分离任务（可能服务已重启或已过期），可点击重试重新执行。',
+              });
+            } else {
+              void pollServerJobUntilTerminal(
+                task.id,
+                task.backendJobId,
+                task.sourceTrackId,
+                task.sourceTrackTitle || task.taskName,
+                task.sourceFileInfo?.durationSec || 0
+              );
+            }
             continue;
           }
 
           const job = res.job;
           if (job.status === 'completed') {
-            try {
-              const record = await downloadServerStemsAndSave({
-                jobId: task.backendJobId,
-                trackId: task.sourceTrackId,
-                duration: task.sourceFileInfo?.durationSec || 0,
-                refineOptions: job.refineOptions,
+            if (!runnersRef.current.has(task.id)) {
+              const ctrl = new AbortController();
+              runnersRef.current.set(task.id, {
+                kind: 'server-stem',
+                abortController: ctrl,
               });
-              await refreshStemMetas(task.sourceTrackId, false);
-              finishTask(task.id, 'completed', {
-                stageLabel: '人声与伴奏分离完成（后台已完成并恢复结果）',
-                resultSummary: `已生成「${task.sourceTrackTitle || task.taskName}」的独立音轨 (${record.modelName})`,
-                stemMeta: {
-                  trackId: task.sourceTrackId,
-                  modelId: record.modelId,
-                  modelName: record.modelName,
-                  engineUsed: record.engineUsed,
-                  duration: record.duration,
-                  createdAt: record.createdAt,
-                  vocalSizeBytes: record.vocalBlob.size,
-                  instrumentalSizeBytes: record.instrumentalBlob.size,
-                  qualityPreset: record.qualityPreset,
-                  aiAdvisorSummary: record.aiAdvisorSummary,
-                },
-              });
-            } catch (err) {
-              finishTask(task.id, 'error', {
-                stageLabel: '恢复下载分离结果失败',
-                errorMessage: err instanceof Error ? err.message : '下载音轨失败',
+              const backendJobId = task.backendJobId;
+              const sourceTrackId = task.sourceTrackId;
+              void syncCompletedServerJobToLocal({
+                taskId: task.id,
+                jobId: backendJobId,
+                job,
+                sourceTrackId,
+                sourceTrackTitle: task.sourceTrackTitle || task.taskName,
+                durationSec: task.sourceFileInfo?.durationSec || 0,
+                signal: ctrl.signal,
+                fromReconcile: true,
+              }).catch((err) => {
+                if (err instanceof DOMException && err.name === 'AbortError') {
+                  return;
+                }
+                finishTask(task.id, 'error', {
+                  stageLabel: '恢复下载分离结果失败',
+                  errorMessage: err instanceof Error ? err.message : '下载音轨失败',
+                });
               });
             }
             continue;
@@ -2554,34 +2865,63 @@ export const TaskCenterProvider: React.FC<{ children: React.ReactNode }> = ({
     [tasks]
   );
 
-  const value: TaskCenterContextValue = {
-    tasks,
-    selectedTaskId,
-    setSelectedTaskId,
-    hasLocalBackgroundTask,
-    runningCount,
-    queuedCount,
-    completedCount,
-    failedCount,
-    enqueueStemSeparationTask,
-    enqueueMvExportTask,
-    getActiveStemTaskForTrack,
-    getLatestStemTaskForTrack,
-    getLatestMvExportTaskForTrack,
-    downloadMvExportResult,
-    beginAdHocTask,
-    updateTask,
-    finishTask,
-    pauseTask,
-    resumeTask,
-    cancelTask,
-    retryTask,
-    deleteTaskRecord,
-    deleteTaskStemResult,
-    deleteTaskMvExportResult,
-    clearCompletedOrAllTasks,
-    reloadTasksFromStorage,
-  };
+  const value = useMemo<TaskCenterContextValue>(
+    () => ({
+      tasks,
+      selectedTaskId,
+      setSelectedTaskId,
+      hasLocalBackgroundTask,
+      runningCount,
+      queuedCount,
+      completedCount,
+      failedCount,
+      enqueueStemSeparationTask,
+      enqueueMvExportTask,
+      getActiveStemTaskForTrack,
+      getLatestStemTaskForTrack,
+      getLatestMvExportTaskForTrack,
+      downloadMvExportResult,
+      beginAdHocTask,
+      updateTask,
+      finishTask,
+      pauseTask,
+      resumeTask,
+      cancelTask,
+      retryTask,
+      deleteTaskRecord,
+      deleteTaskStemResult,
+      deleteTaskMvExportResult,
+      clearCompletedOrAllTasks,
+      reloadTasksFromStorage,
+    }),
+    [
+      tasks,
+      selectedTaskId,
+      hasLocalBackgroundTask,
+      runningCount,
+      queuedCount,
+      completedCount,
+      failedCount,
+      enqueueStemSeparationTask,
+      enqueueMvExportTask,
+      getActiveStemTaskForTrack,
+      getLatestStemTaskForTrack,
+      getLatestMvExportTaskForTrack,
+      downloadMvExportResult,
+      beginAdHocTask,
+      updateTask,
+      finishTask,
+      pauseTask,
+      resumeTask,
+      cancelTask,
+      retryTask,
+      deleteTaskRecord,
+      deleteTaskStemResult,
+      deleteTaskMvExportResult,
+      clearCompletedOrAllTasks,
+      reloadTasksFromStorage,
+    ]
+  );
 
   return (
     <TaskCenterContext.Provider value={value}>

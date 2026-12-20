@@ -40,7 +40,7 @@ export interface AiMatchBatchResult {
   modelUsed: string;
 }
 
-const VALID_SOURCES = new Set<string>(['netease', 'joox', 'kuwo', 'audius']);
+const VALID_SOURCES = new Set<string>(['netease', 'joox', 'kuwo', 'kugou', 'audius']);
 
 interface RawLlmMatchItem {
   query?: unknown;
@@ -117,6 +117,7 @@ function normalizeLlmMatches(
         perSourceBest.joox ||
         perSourceBest.netease ||
         perSourceBest.kuwo ||
+        perSourceBest.kugou ||
         perSourceBest.audius ||
         group.candidates[0]?.id ||
         '';

@@ -1,10 +1,12 @@
 import {
   AnimationIntensity,
   AudioDspSettings,
+  BuiltInMdxModelId,
   LiquidTypographySettings,
   MvMidBreakRange,
   MvTheaterPhase,
   StemSeparationQuality,
+  TrackStemsMeta,
 } from './music';
 
 export type AiSubTab = 'assistant' | 'toolbox' | 'providers' | 'history';
@@ -324,18 +326,7 @@ export interface AiTaskRecord {
   // Result & error tracking
   resultSummary?: string;
   resultData?: unknown;
-  stemMeta?: {
-    trackId: string;
-    modelId: string;
-    modelName: string;
-    engineUsed: 'local-webgpu' | 'local-wasm' | 'server-onnx';
-    duration: number;
-    createdAt: number;
-    vocalSizeBytes: number;
-    instrumentalSizeBytes: number;
-    qualityPreset?: StemSeparationQuality;
-    aiAdvisorSummary?: string;
-  };
+  stemMeta?: TrackStemsMeta;
   mvExportConfig?: MvExportTaskConfig;
   mvExportResult?: MvExportResultMeta;
   hasResumableCheckpoint?: boolean;
@@ -348,6 +339,7 @@ export interface AiTaskRecord {
     engineMode?: 'auto' | 'local' | 'server';
     serviceId?: string;
     aiProviderId?: string;
+    mdxModelId?: BuiltInMdxModelId;
     qualityPreset?: StemSeparationQuality;
     extra?: Record<string, unknown>;
   };

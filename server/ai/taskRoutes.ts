@@ -708,7 +708,7 @@ export function createAiRouter(): Router {
       });
       res.json({
         ok: true,
-        message: '内置 UVR MDX-Net (Kim_Vocal_2) 推理服务就绪',
+        message: '内置 UVR MDX-Net 引擎 (Voc_FT / Inst_HQ_4 / 双模型精分) 就绪',
         service: updated,
       });
       return;
@@ -2326,7 +2326,7 @@ CRITICAL RULES:
           : 'balanced';
 
       const systemInstruction = `You are LUMINA MUSIC's Senior Acoustic Source-Separation Strategist.
-Your role is to analyze a song's acoustic telemetry (stereo width, sub-bass ratio, mid-vocal band ratio, high-frequency air/hi-hat energy, dynamic crest factor, RMS/peak levels), metadata/lyrics, and optional audio sample to compute optimal post-separation spectral refinement parameters for the neural MDX-Net (Kim_Vocal_2) vocal/instrumental splitter.
+Your role is to analyze a song's acoustic telemetry (stereo width, sub-bass ratio, mid-vocal band ratio, high-frequency air/hi-hat energy, dynamic crest factor, RMS/peak levels), metadata/lyrics, and optional audio sample to compute optimal post-separation spectral refinement parameters for the neural UVR MDX-Net (Voc_FT / Inst_HQ_4) vocal/instrumental splitter.
 
 Target quality preference requested by user: "${safePreset}".
 Parameter guidelines & safe ranges:

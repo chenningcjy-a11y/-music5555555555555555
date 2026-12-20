@@ -6,8 +6,11 @@ import {
   createMdxScratchBuffers,
   encodeStereoWav,
   finalizeStems,
+  finalizeStemsEnsemble,
+  finalizeStemsFromInstrumental,
+  getMdxModelDescriptor,
   getPresetRefineDefaults,
-  MDX_MODEL_CONFIG,
+  MdxSingleModelSpec,
   stftChunkToTensor,
   tensorToIstftChunk,
 } from '../audio/mdxDsp';
@@ -50,6 +53,8 @@ export type WorkerOutMessage =
       instrumentalWavBuffer: ArrayBuffer;
       engineUsed: 'local-webgpu' | 'local-wasm';
       duration: number;
+      mdxModelId?: string;
+      mdxModelName?: string;
     }
   | {
       type: 'cancelled';
@@ -61,6 +66,7 @@ export type WorkerOutMessage =
       error: string;
     };
 
+let cachedModelId: string | null = null;
 let cachedSession: ort.InferenceSession | null = null;
 let cachedEngineType: 'local-webgpu' | 'local-wasm' | null = null;
 
@@ -81,9 +87,30 @@ function wakeResumeWaiters(): void {
   for (const fn of list) fn();
 }
 
-async function downloadModelInWorker(taskId: string): Promise<ArrayBuffer> {
-  const existing = await getCachedModelBytes(MDX_MODEL_CONFIG.id);
-  if (existing && existing.byteLength > 10_000_000) {
+async function releaseCachedSession(): Promise<void> {
+  if (cachedSession) {
+    try {
+      const releasable = cachedSession as ort.InferenceSession & {
+        release?: () => Promise<void>;
+      };
+      if (typeof releasable.release === 'function') {
+        await releasable.release();
+      }
+    } catch {
+      // ignore release failure
+    }
+  }
+  cachedModelId = null;
+  cachedSession = null;
+  cachedEngineType = null;
+}
+
+async function downloadModelInWorker(
+  taskId: string,
+  spec: MdxSingleModelSpec
+): Promise<ArrayBuffer> {
+  const existing = await getCachedModelBytes(spec.id);
+  if (existing && (existing.byteLength === spec.sizeBytes || existing.byteLength > 20_000_000)) {
     return existing;
   }
 
@@ -92,20 +119,20 @@ async function downloadModelInWorker(taskId: string): Promise<ArrayBuffer> {
     taskId,
     status: 'downloading-model',
     progress: 2,
-    stageLabel: '首次使用正在下载本地 AI 模型 (Kim_Vocal_2)',
-    detailLabel: '约 66.7 MB · 独立 Web Worker 线程加载',
+    stageLabel: `首次使用正在下载本地 AI 模型 (${spec.id})`,
+    detailLabel: `约 ${(spec.sizeBytes / (1024 * 1024)).toFixed(1)} MB · 独立 Web Worker 线程加载`,
     engineLabel: '本地 Web Worker',
   } satisfies WorkerOutMessage);
 
-  const res = await fetch('/api/stems/model');
+  const res = await fetch(`/api/stems/model?modelId=${encodeURIComponent(spec.id)}`);
   if (!res.ok) {
     throw new Error(`下载 AI 模型失败 (${res.status})`);
   }
 
-  const totalHeader = Number(res.headers.get('Content-Length') || 66759214);
+  const totalHeader = Number(res.headers.get('Content-Length') || spec.sizeBytes);
   if (!res.body) {
     const buf = await res.arrayBuffer();
-    await saveCachedModelBytes(MDX_MODEL_CONFIG.id, buf);
+    await saveCachedModelBytes(spec.id, buf);
     return buf;
   }
 
@@ -129,7 +156,7 @@ async function downloadModelInWorker(taskId: string): Promise<ArrayBuffer> {
         taskId,
         status: 'downloading-model',
         progress: Math.max(2, pct),
-        stageLabel: '正在下载本地 AI 分离模型 (Kim_Vocal_2)',
+        stageLabel: `正在下载本地 AI 分离模型 (${spec.id})`,
         detailLabel: `${(received / (1024 * 1024)).toFixed(1)} MB / ${(
           totalHeader /
           (1024 * 1024)
@@ -145,18 +172,26 @@ async function downloadModelInWorker(taskId: string): Promise<ArrayBuffer> {
     combined.set(c, offset);
     offset += c.byteLength;
   }
-  await saveCachedModelBytes(MDX_MODEL_CONFIG.id, combined.buffer);
+  await saveCachedModelBytes(spec.id, combined.buffer);
   return combined.buffer;
 }
 
-async function ensureWorkerSession(taskId: string): Promise<{
+async function createWasmSession(modelBytes: ArrayBuffer): Promise<ort.InferenceSession> {
+  return ort.InferenceSession.create(new Uint8Array(modelBytes), {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+  });
+}
+
+async function ensureWorkerSession(
+  taskId: string,
+  spec: MdxSingleModelSpec,
+  forceWasm = false
+): Promise<{
   session: ort.InferenceSession;
   engineUsed: 'local-webgpu' | 'local-wasm';
+  modelBytes: ArrayBuffer;
 }> {
-  if (cachedSession && cachedEngineType) {
-    return { session: cachedSession, engineUsed: cachedEngineType };
-  }
-
   ort.env.wasm.wasmPaths = '/ort-wasm/';
   const supportsSab =
     typeof SharedArrayBuffer !== 'undefined' &&
@@ -165,50 +200,232 @@ async function ensureWorkerSession(taskId: string): Promise<{
     ? Math.min(4, navigator.hardwareConcurrency || 2)
     : 1;
 
-  const modelBytes = await downloadModelInWorker(taskId);
+  const modelBytes = await downloadModelInWorker(taskId, spec);
   if (isCancelled) throw new DOMException('用户已取消任务', 'AbortError');
+
+  if (
+    cachedSession &&
+    cachedEngineType &&
+    cachedModelId === spec.id &&
+    (!forceWasm || cachedEngineType === 'local-wasm')
+  ) {
+    return { session: cachedSession, engineUsed: cachedEngineType, modelBytes };
+  }
+
+  await releaseCachedSession();
 
   self.postMessage({
     type: 'progress',
     taskId,
     status: 'decoding',
     progress: 22,
-    stageLabel: '正在初始化 Web Worker 神经网络推理会话',
-    detailLabel: '检测 WebGPU / WebAssembly 硬件加速',
+    stageLabel: `正在初始化 ${spec.id} 推理会话`,
+    detailLabel: forceWasm
+      ? '使用 WebAssembly 兼容模式推理'
+      : '检测 WebGPU / WebAssembly 硬件加速',
     engineLabel: '本地 Web Worker',
   } satisfies WorkerOutMessage);
 
-  const navGpu = (navigator as unknown as { gpu?: { requestAdapter?: () => Promise<unknown> } }).gpu;
-  if (navGpu && typeof navGpu.requestAdapter === 'function') {
-    try {
-      const adapter = await navGpu.requestAdapter();
-      if (adapter) {
-        const gpuSession = await ort.InferenceSession.create(
-          new Uint8Array(modelBytes),
-          {
-            executionProviders: ['webgpu'],
-            graphOptimizationLevel: 'all',
-          }
-        );
-        cachedSession = gpuSession;
-        cachedEngineType = 'local-webgpu';
-        return { session: gpuSession, engineUsed: 'local-webgpu' };
+  if (!forceWasm) {
+    const navGpu = (
+      navigator as unknown as { gpu?: { requestAdapter?: () => Promise<unknown> } }
+    ).gpu;
+    if (navGpu && typeof navGpu.requestAdapter === 'function') {
+      try {
+        const adapter = await navGpu.requestAdapter();
+        if (adapter) {
+          const gpuSession = await ort.InferenceSession.create(
+            new Uint8Array(modelBytes),
+            {
+              executionProviders: ['webgpu'],
+              graphOptimizationLevel: 'all',
+            }
+          );
+          cachedModelId = spec.id;
+          cachedSession = gpuSession;
+          cachedEngineType = 'local-webgpu';
+          return { session: gpuSession, engineUsed: 'local-webgpu', modelBytes };
+        }
+      } catch {
+        // Fallback to WASM
       }
-    } catch {
-      // Fallback to WASM
     }
   }
 
-  const wasmSession = await ort.InferenceSession.create(
-    new Uint8Array(modelBytes),
-    {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-    }
-  );
+  const wasmSession = await createWasmSession(modelBytes);
+  cachedModelId = spec.id;
   cachedSession = wasmSession;
   cachedEngineType = 'local-wasm';
-  return { session: wasmSession, engineUsed: 'local-wasm' };
+  return { session: wasmSession, engineUsed: 'local-wasm', modelBytes };
+}
+
+async function runSingleModelPassInWorker(params: {
+  taskId: string;
+  spec: MdxSingleModelSpec;
+  mixL: Float32Array;
+  mixR: Float32Array;
+  overlapSamples: number;
+  passIndex: number;
+  totalPasses: number;
+}): Promise<{
+  accL: Float32Array;
+  accR: Float32Array;
+  weightAcc: Float32Array;
+  engineUsed: 'local-webgpu' | 'local-wasm';
+}> {
+  const { taskId, spec, mixL, mixR, overlapSamples, passIndex, totalPasses } = params;
+  let { session, engineUsed } = await ensureWorkerSession(taskId, spec, false);
+
+  const getEngineLabel = (eng: 'local-webgpu' | 'local-wasm') =>
+    eng === 'local-webgpu'
+      ? '本地 Web Worker · WebGPU'
+      : '本地 Web Worker · WASM';
+
+  const totalSamples = mixL.length;
+  const plan = buildChunkPlan(totalSamples, overlapSamples, spec);
+  const totalChunks = plan.length;
+
+  const accL = new Float32Array(totalSamples);
+  const accR = new Float32Array(totalSamples);
+  const weightAcc = new Float32Array(totalSamples);
+
+  const chunkLen = spec.chunkSamples;
+  const chunkInL = new Float32Array(chunkLen);
+  const chunkInR = new Float32Array(chunkLen);
+  const chunkOutL = new Float32Array(chunkLen);
+  const chunkOutR = new Float32Array(chunkLen);
+  const tensorData = new Float32Array(1 * 4 * spec.dimF * spec.framesPerChunk);
+  const dspScratch = createMdxScratchBuffers(spec);
+
+  const passSpan = 67 / totalPasses;
+  const passBaseProgress = 25 + passIndex * passSpan;
+  const passTag =
+    totalPasses > 1
+      ? `阶段 ${passIndex + 1}/${totalPasses} (${spec.id}) · `
+      : '';
+
+  let elapsedMsSum = 0;
+  let completedChunks = 0;
+
+  for (let idx = 0; idx < totalChunks; idx++) {
+    if (isCancelled) {
+      throw new DOMException('用户已取消任务', 'AbortError');
+    }
+
+    if (isPaused) {
+      self.postMessage({
+        type: 'progress',
+        taskId,
+        status: 'paused',
+        progress: Math.round(passBaseProgress + (idx / Math.max(1, totalChunks)) * passSpan),
+        stageLabel: `本地推理已暂停 (${idx}/${totalChunks})`,
+        detailLabel: '等待点击「继续」恢复推理（请保持当前标签页打开）',
+        stepLabel: `${idx}/${totalChunks}`,
+        currentChunk: idx,
+        totalChunks,
+        estimatedRemainingSec: null,
+        engineLabel: getEngineLabel(engineUsed),
+      } satisfies WorkerOutMessage);
+      await waitWhilePaused();
+      if (isCancelled) {
+        throw new DOMException('用户已取消任务', 'AbortError');
+      }
+    }
+
+    const item = plan[idx];
+    const currentAvgSec =
+      completedChunks >= 1
+        ? Math.max(
+            1,
+            Math.round(
+              ((totalChunks - completedChunks) * (elapsedMsSum / completedChunks)) / 1000
+            )
+          )
+        : null;
+
+    self.postMessage({
+      type: 'progress',
+      taskId,
+      status: 'separating',
+      progress: Math.round(passBaseProgress + (idx / Math.max(1, totalChunks)) * passSpan),
+      stageLabel: `${passTag}本地 Web Worker 正在分离 (${idx + 1}/${totalChunks})`,
+      detailLabel: `${spec.id} · 分段 ${idx + 1} / ${totalChunks}`,
+      stepLabel: `${idx + 1}/${totalChunks}`,
+      currentChunk: idx + 1,
+      totalChunks,
+      estimatedRemainingSec: currentAvgSec,
+      engineLabel: getEngineLabel(engineUsed),
+    } satisfies WorkerOutMessage);
+
+    await new Promise((r) => setTimeout(r, 0));
+    if (isCancelled) {
+      throw new DOMException('用户已取消任务', 'AbortError');
+    }
+
+    const t0 = performance.now();
+    chunkInL.fill(0);
+    chunkInR.fill(0);
+    chunkInL.set(mixL.subarray(item.start, item.end), 0);
+    chunkInR.set(mixR.subarray(item.start, item.end), 0);
+
+    stftChunkToTensor(chunkInL, chunkInR, tensorData, dspScratch, spec);
+    const inputTensor = new ort.Tensor('float32', tensorData, [
+      1,
+      4,
+      spec.dimF,
+      spec.framesPerChunk,
+    ]);
+
+    const inputName = session.inputNames?.[0] || 'input';
+    const outputName = session.outputNames?.[0] || 'output';
+
+    let outputMap: ort.InferenceSession.OnnxValueMapType;
+    try {
+      outputMap = await session.run({ [inputName]: inputTensor });
+    } catch (runErr) {
+      // Automatic runtime fallback from WebGPU to WASM if GPU shaders/ops fail mid-run
+      if (engineUsed === 'local-webgpu') {
+        const wasmRes = await ensureWorkerSession(taskId, spec, true);
+        session = wasmRes.session;
+        engineUsed = wasmRes.engineUsed;
+        const wInput = session.inputNames?.[0] || 'input';
+        outputMap = await session.run({ [wInput]: inputTensor });
+      } else {
+        throw runErr;
+      }
+    }
+
+    if (isCancelled) {
+      throw new DOMException('用户已取消任务', 'AbortError');
+    }
+
+    const outTensor = (outputMap[outputName] || Object.values(outputMap)[0])
+      .data as Float32Array;
+    tensorToIstftChunk(
+      outTensor,
+      chunkOutL,
+      chunkOutR,
+      spec.compensate,
+      dspScratch,
+      spec
+    );
+    accumulateChunk(
+      item,
+      totalChunks,
+      chunkOutL,
+      chunkOutR,
+      accL,
+      accR,
+      weightAcc,
+      overlapSamples,
+      spec
+    );
+
+    elapsedMsSum += Math.max(1, performance.now() - t0);
+    completedChunks++;
+  }
+
+  return { accL, accR, weightAcc, engineUsed };
 }
 
 self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
@@ -239,164 +456,131 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
     const mixL = new Float32Array(leftBuffer);
     const mixR = new Float32Array(rightBuffer);
 
-    const { session, engineUsed } = await ensureWorkerSession(taskId);
-    const engineLabel =
-      engineUsed === 'local-webgpu'
-        ? '本地 Web Worker · WebGPU'
-        : '本地 Web Worker · WASM';
-
+    const modelDescriptor = getMdxModelDescriptor(refineOptions?.mdxModelId);
     const presetDefaults = getPresetRefineDefaults(
       refineOptions?.qualityPreset || 'balanced'
     );
     const overlapSamples =
       refineOptions?.overlapSamples ?? presetDefaults.overlapSamples ?? CHUNK_OVERLAP_SAMPLES;
 
-    const totalSamples = mixL.length;
-    const plan = buildChunkPlan(totalSamples, overlapSamples);
-    const totalChunks = plan.length;
+    let vocalL: Float32Array;
+    let vocalR: Float32Array;
+    let instL: Float32Array;
+    let instR: Float32Array;
+    let finalEngineUsed: 'local-webgpu' | 'local-wasm' = 'local-wasm';
 
-    const accL = new Float32Array(totalSamples);
-    const accR = new Float32Array(totalSamples);
-    const weightAcc = new Float32Array(totalSamples);
+    if (modelDescriptor.isEnsemble && modelDescriptor.models.length >= 2) {
+      const vocSpec = modelDescriptor.models[0];
+      const instSpec = modelDescriptor.models[1];
 
-    const chunkLen = MDX_MODEL_CONFIG.chunkSamples;
-    const chunkInL = new Float32Array(chunkLen);
-    const chunkInR = new Float32Array(chunkLen);
-    const chunkOutL = new Float32Array(chunkLen);
-    const chunkOutR = new Float32Array(chunkLen);
-    const tensorData = new Float32Array(
-      1 * 4 * MDX_MODEL_CONFIG.dimF * MDX_MODEL_CONFIG.framesPerChunk
-    );
-    const dspScratch = createMdxScratchBuffers();
+      const vocPass = await runSingleModelPassInWorker({
+        taskId,
+        spec: vocSpec,
+        mixL,
+        mixR,
+        overlapSamples,
+        passIndex: 0,
+        totalPasses: 2,
+      });
 
-    let elapsedMsSum = 0;
-    let completedChunks = 0;
+      const instPass = await runSingleModelPassInWorker({
+        taskId,
+        spec: instSpec,
+        mixL,
+        mixR,
+        overlapSamples,
+        passIndex: 1,
+        totalPasses: 2,
+      });
 
-    for (let idx = 0; idx < totalChunks; idx++) {
-      if (isCancelled) {
-        self.postMessage({ type: 'cancelled', taskId } satisfies WorkerOutMessage);
-        return;
-      }
-
-      if (isPaused) {
-        self.postMessage({
-          type: 'progress',
-          taskId,
-          status: 'paused',
-          progress: Math.round(25 + (idx / totalChunks) * 67),
-          stageLabel: `本地推理已暂停 (${idx}/${totalChunks})`,
-          detailLabel: '等待点击「继续」恢复推理（请保持当前标签页打开）',
-          stepLabel: `${idx}/${totalChunks}`,
-          currentChunk: idx,
-          totalChunks,
-          estimatedRemainingSec: null,
-          engineLabel,
-        } satisfies WorkerOutMessage);
-        await waitWhilePaused();
-        if (isCancelled) {
-          self.postMessage({ type: 'cancelled', taskId } satisfies WorkerOutMessage);
-          return;
-        }
-      }
-
-      const item = plan[idx];
-      const currentAvgSec =
-        completedChunks >= 1
-          ? Math.max(
-              1,
-              Math.round(((totalChunks - completedChunks) * (elapsedMsSum / completedChunks)) / 1000)
-            )
-          : null;
+      finalEngineUsed = instPass.engineUsed;
 
       self.postMessage({
         type: 'progress',
         taskId,
-        status: 'separating',
-        progress: Math.round(25 + (idx / totalChunks) * 67),
-        stageLabel: `本地 Web Worker 正在分离 (${idx + 1}/${totalChunks})`,
-        detailLabel: `Kim_Vocal_2 · 分段 ${idx + 1} / ${totalChunks}`,
-        stepLabel: `${idx + 1}/${totalChunks}`,
-        currentChunk: idx + 1,
-        totalChunks,
-        estimatedRemainingSec: currentAvgSec,
-        engineLabel,
+        status: 'encoding',
+        progress: 94,
+        stageLabel: '正在融合双模型结果并封装人声/伴奏 WAV 音轨',
+        detailLabel: `${vocSpec.id} + ${instSpec.id} 双模型互补精修`,
+        stepLabel: '2/2',
+        estimatedRemainingSec: 1,
+        engineLabel:
+          finalEngineUsed === 'local-webgpu'
+            ? '本地 Web Worker · WebGPU'
+            : '本地 Web Worker · WASM',
       } satisfies WorkerOutMessage);
 
-      // Yield briefly to receive pause/cancel postMessages between chunks
-      await new Promise((r) => setTimeout(r, 0));
-      if (isCancelled) {
-        self.postMessage({ type: 'cancelled', taskId } satisfies WorkerOutMessage);
-        return;
-      }
-
-      const t0 = performance.now();
-      chunkInL.fill(0);
-      chunkInR.fill(0);
-      chunkInL.set(mixL.subarray(item.start, item.end), 0);
-      chunkInR.set(mixR.subarray(item.start, item.end), 0);
-
-      stftChunkToTensor(chunkInL, chunkInR, tensorData, dspScratch);
-      const inputTensor = new ort.Tensor('float32', tensorData, [
-        1,
-        4,
-        MDX_MODEL_CONFIG.dimF,
-        MDX_MODEL_CONFIG.framesPerChunk,
-      ]);
-      const outputMap = await session.run({ input: inputTensor });
-      if (isCancelled) {
-        self.postMessage({ type: 'cancelled', taskId } satisfies WorkerOutMessage);
-        return;
-      }
-
-      const outTensor = outputMap.output.data as Float32Array;
-      tensorToIstftChunk(
-        outTensor,
-        chunkOutL,
-        chunkOutR,
-        MDX_MODEL_CONFIG.compensate,
-        dspScratch
+      const finalized = finalizeStemsEnsemble(
+        mixL,
+        mixR,
+        vocPass.accL,
+        vocPass.accR,
+        vocPass.weightAcc,
+        instPass.accL,
+        instPass.accR,
+        instPass.weightAcc,
+        refineOptions
       );
-      accumulateChunk(
-        item,
-        totalChunks,
-        chunkOutL,
-        chunkOutR,
-        accL,
-        accR,
-        weightAcc,
-        overlapSamples
-      );
+      vocalL = finalized.vocalL;
+      vocalR = finalized.vocalR;
+      instL = finalized.instL;
+      instR = finalized.instR;
+    } else {
+      const spec = modelDescriptor.models[0];
+      const pass = await runSingleModelPassInWorker({
+        taskId,
+        spec,
+        mixL,
+        mixR,
+        overlapSamples,
+        passIndex: 0,
+        totalPasses: 1,
+      });
 
-      elapsedMsSum += Math.max(1, performance.now() - t0);
-      completedChunks++;
+      finalEngineUsed = pass.engineUsed;
+
+      self.postMessage({
+        type: 'progress',
+        taskId,
+        status: 'encoding',
+        progress: 94,
+        stageLabel: '正在应用频谱精修并封装人声/伴奏 WAV 音轨',
+        detailLabel: refineOptions?.aiAdvisorSummary
+          ? `AI 协同策略：${refineOptions.aiAdvisorSummary.slice(0, 48)}`
+          : `${modelDescriptor.name} · 44.1kHz / 16-bit 立体声输出`,
+        estimatedRemainingSec: 1,
+        engineLabel:
+          finalEngineUsed === 'local-webgpu'
+            ? '本地 Web Worker · WebGPU'
+            : '本地 Web Worker · WASM',
+      } satisfies WorkerOutMessage);
+
+      const finalized =
+        spec.primaryStem === 'instrumental'
+          ? finalizeStemsFromInstrumental(
+              mixL,
+              mixR,
+              pass.accL,
+              pass.accR,
+              pass.weightAcc,
+              refineOptions
+            )
+          : finalizeStems(
+              mixL,
+              mixR,
+              pass.accL,
+              pass.accR,
+              pass.weightAcc,
+              refineOptions
+            );
+      vocalL = finalized.vocalL;
+      vocalR = finalized.vocalR;
+      instL = finalized.instL;
+      instR = finalized.instR;
     }
 
-    self.postMessage({
-      type: 'progress',
-      taskId,
-      status: 'encoding',
-      progress: 94,
-      stageLabel: '正在应用频谱精修并封装人声/伴奏 WAV 音轨',
-      detailLabel: refineOptions?.aiAdvisorSummary
-        ? `AI 协同策略：${refineOptions.aiAdvisorSummary.slice(0, 48)}`
-        : '44.1kHz / 16-bit 立体声双轨输出',
-      stepLabel: `${totalChunks}/${totalChunks}`,
-      currentChunk: totalChunks,
-      totalChunks,
-      estimatedRemainingSec: 1,
-      engineLabel,
-    } satisfies WorkerOutMessage);
-
-    const { vocalL, vocalR, instL, instR } = finalizeStems(
-      mixL,
-      mixR,
-      accL,
-      accR,
-      weightAcc,
-      refineOptions
-    );
-    const vocalWav = encodeStereoWav(vocalL, vocalR, MDX_MODEL_CONFIG.sampleRate);
-    const instWav = encodeStereoWav(instL, instR, MDX_MODEL_CONFIG.sampleRate);
+    const vocalWav = encodeStereoWav(vocalL, vocalR, modelDescriptor.sampleRate);
+    const instWav = encodeStereoWav(instL, instR, modelDescriptor.sampleRate);
 
     const vCopy = vocalWav.slice().buffer;
     const iCopy = instWav.slice().buffer;
@@ -412,8 +596,10 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
         trackId,
         vocalWavBuffer: vCopy,
         instrumentalWavBuffer: iCopy,
-        engineUsed,
+        engineUsed: finalEngineUsed,
         duration,
+        mdxModelId: modelDescriptor.id,
+        mdxModelName: modelDescriptor.name,
       } satisfies WorkerOutMessage,
       [vCopy, iCopy]
     );

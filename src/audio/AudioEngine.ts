@@ -1,5 +1,64 @@
-import { AudioAnalysisFrame, AudioDspSettings } from '../types/music';
-import { DEFAULT_AUDIO_SETTINGS, EQ_BANDS } from '../utils/constants';
+import { AudioAnalysisFrame, AudioDspSettings, MusicLabSettings } from '../types/music';
+import {
+  DEFAULT_AUDIO_SETTINGS,
+  DEFAULT_MUSIC_LAB_SETTINGS,
+  EQ_BANDS,
+} from '../utils/constants';
+import { buildTubeSaturationCurve, normalizeMusicLabSettings } from './musicLabMath';
+
+const LAB_QUANTIZER_WORKLET_CODE = `
+class LuminaLabQuantizerProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: 'holdSamples', defaultValue: 1, minValue: 1, maxValue: 64, automationRate: 'k-rate' },
+      { name: 'bitDepth', defaultValue: 24, minValue: 4, maxValue: 24, automationRate: 'k-rate' },
+      { name: 'ditherAmount', defaultValue: 0, minValue: 0, maxValue: 1, automationRate: 'k-rate' }
+    ];
+  }
+  constructor() {
+    super();
+    this.phase = [0, 0];
+    this.held = [0, 0];
+  }
+  process(inputs, outputs, parameters) {
+    const input = inputs[0];
+    const output = outputs[0];
+    if (!input || !output) return true;
+    const hold = Math.max(1, parameters.holdSamples[0] || 1);
+    const bits = Math.max(4, Math.min(24, Math.round(parameters.bitDepth[0] || 24)));
+    const dither = Math.max(0, Math.min(1, parameters.ditherAmount[0] || 0));
+    const quantizeOn = bits < 24;
+    const levels = Math.pow(2, bits - 1);
+    const stepSize = 1 / levels;
+    const channels = Math.min(input.length, output.length);
+    for (let ch = 0; ch < channels; ch++) {
+      const inBuf = input[ch];
+      const outBuf = output[ch];
+      let p = this.phase[ch] || 0;
+      let h = this.held[ch] || 0;
+      for (let i = 0; i < inBuf.length; i++) {
+        p += 1;
+        if (p >= hold) {
+          p -= hold;
+          let sample = inBuf[i];
+          if (quantizeOn) {
+            const tpdf = dither > 0 ? ((Math.random() - Math.random()) * stepSize * dither) : 0;
+            sample = Math.round((sample + tpdf) * levels) / levels;
+            if (sample > 1) sample = 1;
+            else if (sample < -1) sample = -1;
+          }
+          h = sample;
+        }
+        outBuf[i] = h;
+      }
+      this.phase[ch] = p;
+      this.held[ch] = h;
+    }
+    return true;
+  }
+}
+registerProcessor('lumina-lab-quantizer', LuminaLabQuantizerProcessor);
+`;
 
 export interface StemMeterLevels {
   vocalLevel: number; // 0..1
@@ -26,6 +85,8 @@ export class LuminaAudioEngine {
 
   // Decoded AI Stem Buffers & Active Buffer Sources
   private stemsTrackId: string | null = null;
+  private stemsLoadSeq = 0;
+  private stopStemTimer: number | null = null;
   private vocalBuffer: AudioBuffer | null = null;
   private instrumentalBuffer: AudioBuffer | null = null;
   private vocalSource: AudioBufferSourceNode | null = null;
@@ -65,10 +126,44 @@ export class LuminaAudioEngine {
   private reverbDryGain: GainNode | null = null;
   private reverbWetGain: GainNode | null = null;
 
+  // Music Lab Real-Time Mastering & Experimental Chain
+  private labPreGain: GainNode | null = null;
+  private labBypassGain: GainNode | null = null;
+  private labWetGain: GainNode | null = null;
+  private labHpFilter: BiquadFilterNode | null = null;
+  private labLpFilter: BiquadFilterNode | null = null;
+  private labSubHarmonicFilter: BiquadFilterNode | null = null;
+  private labMidFocusFilter: BiquadFilterNode | null = null;
+  private labAirFilter: BiquadFilterNode | null = null;
+  private labWaveShaper: WaveShaperNode | null = null;
+  private labPostShaperGain: GainNode | null = null;
+  private labQuantizerBypassGain: GainNode | null = null;
+  private labQuantizerWetGain: GainNode | null = null;
+  private labQuantizerNode: AudioWorkletNode | null = null;
+  private labQuantizerLoading = false;
+  private labQuantizerReady = false;
+  private labCompressor: DynamicsCompressorNode | null = null;
+  private labMidGain: GainNode | null = null;
+  private labSideGain: GainNode | null = null;
+  private labPhaseInvertRightGain: GainNode | null = null;
+  private labHaasDelayR: DelayNode | null = null;
+  private labEchoDelay: DelayNode | null = null;
+  private labEchoFeedbackGain: GainNode | null = null;
+  private labEchoWetGain: GainNode | null = null;
+  private labEchoDryGain: GainNode | null = null;
+  private labConvolver: ConvolverNode | null = null;
+  private labReverbDryGain: GainNode | null = null;
+  private labReverbWetGain: GainNode | null = null;
+  private labPanner: StereoPannerNode | null = null;
+  private labOutputTrimGain: GainNode | null = null;
+  private lastLabTubeDrive = -1;
+  private lastLabReverbDecay = -1;
+
   private freqBuffer: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(1024));
   private timeBuffer: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(2048));
   private stemTimeBuffer: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(512));
   private currentSettings: AudioDspSettings = DEFAULT_AUDIO_SETTINGS;
+  private currentLabSettings: MusicLabSettings = DEFAULT_MUSIC_LAB_SETTINGS;
   private currentVolume = 0.85;
   private currentMuted = false;
   private currentObjectUrl: string | null = null;
@@ -77,6 +172,8 @@ export class LuminaAudioEngine {
   private primingClearTimer: number | null = null;
   private playOpSeq = 0;
   private pendingPlayPromise: Promise<void> | null = null;
+  private lastSongMixGain = -1;
+  private lastMvMixGain = -1;
 
   public get isPriming(): boolean {
     return this.primingAudio;
@@ -356,12 +453,171 @@ export class LuminaAudioEngine {
 
     this.dspOutGain.connect(this.compressor);
 
-    // Output protection Limiter -> Master Volume -> Analyser -> Speakers
-    this.compressor.connect(this.masterVolumeGain);
+    // Output protection Limiter -> Music Lab Chain -> Master Volume -> Analyser -> Speakers
+    this.labPreGain = ctx.createGain();
+    this.labBypassGain = ctx.createGain();
+    this.labBypassGain.gain.value = 1;
+    this.labWetGain = ctx.createGain();
+    this.labWetGain.gain.value = 0;
+
+    this.compressor.connect(this.labPreGain);
+    this.labPreGain.connect(this.labBypassGain);
+    this.labBypassGain.connect(this.masterVolumeGain);
+
+    // Music Lab filters & saturation
+    this.labHpFilter = ctx.createBiquadFilter();
+    this.labHpFilter.type = 'highpass';
+    this.labHpFilter.frequency.value = 20;
+    this.labHpFilter.Q.value = 0.7;
+
+    this.labLpFilter = ctx.createBiquadFilter();
+    this.labLpFilter.type = 'lowpass';
+    this.labLpFilter.frequency.value = 20000;
+    this.labLpFilter.Q.value = 0.7;
+
+    this.labSubHarmonicFilter = ctx.createBiquadFilter();
+    this.labSubHarmonicFilter.type = 'lowshelf';
+    this.labSubHarmonicFilter.frequency.value = 68;
+    this.labSubHarmonicFilter.gain.value = 0;
+
+    this.labMidFocusFilter = ctx.createBiquadFilter();
+    this.labMidFocusFilter.type = 'peaking';
+    this.labMidFocusFilter.frequency.value = 1400;
+    this.labMidFocusFilter.Q.value = 1.1;
+    this.labMidFocusFilter.gain.value = 0;
+
+    this.labAirFilter = ctx.createBiquadFilter();
+    this.labAirFilter.type = 'highshelf';
+    this.labAirFilter.frequency.value = 10500;
+    this.labAirFilter.gain.value = 0;
+
+    this.labWaveShaper = ctx.createWaveShaper();
+    this.labWaveShaper.oversample = '2x';
+    this.labWaveShaper.curve = buildTubeSaturationCurve(0);
+    this.lastLabTubeDrive = 0;
+
+    this.labPostShaperGain = ctx.createGain();
+    this.labQuantizerBypassGain = ctx.createGain();
+    this.labQuantizerBypassGain.gain.value = 1;
+    this.labQuantizerWetGain = ctx.createGain();
+    this.labQuantizerWetGain.gain.value = 0;
+
+    this.labCompressor = ctx.createDynamicsCompressor();
+    this.labCompressor.threshold.value = -12;
+    this.labCompressor.ratio.value = 2.2;
+    this.labCompressor.attack.value = 0.01;
+    this.labCompressor.release.value = 0.16;
+
+    this.labPreGain.connect(this.labHpFilter);
+    this.labHpFilter.connect(this.labLpFilter);
+    this.labLpFilter.connect(this.labSubHarmonicFilter);
+    this.labSubHarmonicFilter.connect(this.labMidFocusFilter);
+    this.labMidFocusFilter.connect(this.labAirFilter);
+    this.labAirFilter.connect(this.labWaveShaper);
+    this.labWaveShaper.connect(this.labPostShaperGain);
+
+    this.labPostShaperGain.connect(this.labQuantizerBypassGain);
+    this.labQuantizerBypassGain.connect(this.labCompressor);
+
+    // Music Lab M/S Stereo Width, Mono Fold, Phase Invert & Haas Delay
+    const labSplitter = ctx.createChannelSplitter(2);
+    const labMerger = ctx.createChannelMerger(2);
+    this.labCompressor.connect(labSplitter);
+
+    const labLToMid = ctx.createGain();
+    labLToMid.gain.value = 0.5;
+    const labRToMid = ctx.createGain();
+    labRToMid.gain.value = 0.5;
+    this.labMidGain = ctx.createGain();
+    this.labMidGain.gain.value = 1;
+    labSplitter.connect(labLToMid, 0);
+    labSplitter.connect(labRToMid, 1);
+    labLToMid.connect(this.labMidGain);
+    labRToMid.connect(this.labMidGain);
+
+    const labLToSide = ctx.createGain();
+    labLToSide.gain.value = 0.5;
+    const labRToSide = ctx.createGain();
+    labRToSide.gain.value = -0.5;
+    this.labSideGain = ctx.createGain();
+    this.labSideGain.gain.value = 1;
+    labSplitter.connect(labLToSide, 0);
+    labSplitter.connect(labRToSide, 1);
+    labLToSide.connect(this.labSideGain);
+    labRToSide.connect(this.labSideGain);
+
+    const labSideInvert = ctx.createGain();
+    labSideInvert.gain.value = -1;
+    this.labSideGain.connect(labSideInvert);
+
+    // Left output = Mid + Side
+    this.labMidGain.connect(labMerger, 0, 0);
+    this.labSideGain.connect(labMerger, 0, 0);
+
+    // Right output = (Mid - Side) -> Phase Invert -> Haas Delay
+    const labRightPre = ctx.createGain();
+    this.labMidGain.connect(labRightPre);
+    labSideInvert.connect(labRightPre);
+    this.labPhaseInvertRightGain = ctx.createGain();
+    this.labPhaseInvertRightGain.gain.value = 1;
+    this.labHaasDelayR = ctx.createDelay(0.06);
+    this.labHaasDelayR.delayTime.value = 0;
+    labRightPre.connect(this.labPhaseInvertRightGain);
+    this.labPhaseInvertRightGain.connect(this.labHaasDelayR);
+    this.labHaasDelayR.connect(labMerger, 0, 1);
+
+    // Music Lab Echo Delay
+    this.labEchoDryGain = ctx.createGain();
+    this.labEchoDryGain.gain.value = 1;
+    this.labEchoWetGain = ctx.createGain();
+    this.labEchoWetGain.gain.value = 0;
+    this.labEchoDelay = ctx.createDelay(1.0);
+    this.labEchoDelay.delayTime.value = 0.22;
+    this.labEchoFeedbackGain = ctx.createGain();
+    this.labEchoFeedbackGain.gain.value = 0.25;
+
+    const labEchoMerge = ctx.createGain();
+    labMerger.connect(this.labEchoDryGain);
+    this.labEchoDryGain.connect(labEchoMerge);
+
+    labMerger.connect(this.labEchoDelay);
+    this.labEchoDelay.connect(this.labEchoFeedbackGain);
+    this.labEchoFeedbackGain.connect(this.labEchoDelay);
+    this.labEchoDelay.connect(this.labEchoWetGain);
+    this.labEchoWetGain.connect(labEchoMerge);
+
+    // Music Lab Reverb
+    this.labReverbDryGain = ctx.createGain();
+    this.labReverbDryGain.gain.value = 1;
+    this.labReverbWetGain = ctx.createGain();
+    this.labReverbWetGain.gain.value = 0;
+    this.labConvolver = ctx.createConvolver();
+    this.labConvolver.buffer = this.createStereoImpulseResponse(ctx, 1.8, 2.4);
+    this.lastLabReverbDecay = 1.8;
+
+    const labReverbMerge = ctx.createGain();
+    labEchoMerge.connect(this.labReverbDryGain);
+    this.labReverbDryGain.connect(labReverbMerge);
+    labEchoMerge.connect(this.labConvolver);
+    this.labConvolver.connect(this.labReverbWetGain);
+    this.labReverbWetGain.connect(labReverbMerge);
+
+    // Music Lab Stereo Pan + Output Trim -> labWetGain -> masterVolumeGain
+    this.labPanner = ctx.createStereoPanner();
+    this.labPanner.pan.value = 0;
+    this.labOutputTrimGain = ctx.createGain();
+    this.labOutputTrimGain.gain.value = 1;
+
+    labReverbMerge.connect(this.labPanner);
+    this.labPanner.connect(this.labOutputTrimGain);
+    this.labOutputTrimGain.connect(this.labWetGain);
+    this.labWetGain.connect(this.masterVolumeGain);
+
     this.masterVolumeGain.connect(this.analyser);
     this.analyser.connect(ctx.destination);
 
     this.applySettings(this.currentSettings);
+    this.applyMusicLabSettings(this.currentLabSettings);
     return ctx;
   }
 
@@ -437,7 +693,15 @@ export class LuminaAudioEngine {
     }, 80);
   }
 
+  private clearStopStemTimer(): void {
+    if (this.stopStemTimer !== null) {
+      window.clearTimeout(this.stopStemTimer);
+      this.stopStemTimer = null;
+    }
+  }
+
   private stopStemSources(): void {
+    this.clearStopStemTimer();
     this.stemsActivePlaying = false;
     if (this.vocalSource) {
       try {
@@ -475,13 +739,22 @@ export class LuminaAudioEngine {
     const maxDur = Math.min(this.vocalBuffer.duration, this.instrumentalBuffer.duration);
     if (maxDur <= 0.02) return;
     const clampedOffset = Math.max(0, Math.min(offsetSec, maxDur - 0.02));
+    const rate = this.getEffectivePlaybackRate();
 
     const vSrc = this.ctx.createBufferSource();
     vSrc.buffer = this.vocalBuffer;
+    vSrc.playbackRate.value = rate;
+    if (this.currentLabSettings.enabled && this.currentLabSettings.preservesPitch) {
+      vSrc.detune.value = this.currentLabSettings.fineTuneCents || 0;
+    }
     vSrc.connect(this.vocalGainNode);
 
     const iSrc = this.ctx.createBufferSource();
     iSrc.buffer = this.instrumentalBuffer;
+    iSrc.playbackRate.value = rate;
+    if (this.currentLabSettings.enabled && this.currentLabSettings.preservesPitch) {
+      iSrc.detune.value = this.currentLabSettings.fineTuneCents || 0;
+    }
     iSrc.connect(this.instrumentalGainNode);
 
     const startAt = this.ctx.currentTime + 0.015;
@@ -500,15 +773,22 @@ export class LuminaAudioEngine {
     vocalBlob: Blob,
     instrumentalBlob: Blob
   ): Promise<void> {
+    if (this.stemsTrackId === trackId && this.vocalBuffer && this.instrumentalBuffer) {
+      return;
+    }
+    const loadSeq = ++this.stemsLoadSeq;
     const ctx = this.ensureInitialized();
     const [vArr, iArr] = await Promise.all([
       vocalBlob.arrayBuffer(),
       instrumentalBlob.arrayBuffer(),
     ]);
+    if (loadSeq !== this.stemsLoadSeq) return;
+
     const [vBuf, iBuf] = await Promise.all([
-      ctx.decodeAudioData(vArr.slice(0)),
-      ctx.decodeAudioData(iArr.slice(0)),
+      ctx.decodeAudioData(vArr),
+      ctx.decodeAudioData(iArr),
     ]);
+    if (loadSeq !== this.stemsLoadSeq) return;
 
     this.stopStemSources();
     this.stemsTrackId = trackId;
@@ -526,11 +806,19 @@ export class LuminaAudioEngine {
   }
 
   public clearStems(): void {
+    this.stemsLoadSeq++;
+    const hadStems =
+      this.stemsTrackId !== null ||
+      this.vocalBuffer !== null ||
+      this.instrumentalBuffer !== null ||
+      this.stemsActivePlaying;
     this.stopStemSources();
     this.stemsTrackId = null;
     this.vocalBuffer = null;
     this.instrumentalBuffer = null;
-    this.applySettings(this.currentSettings);
+    if (hadStems) {
+      this.applySettings(this.currentSettings);
+    }
   }
 
   /**
@@ -542,16 +830,28 @@ export class LuminaAudioEngine {
       !this.stemsActivePlaying ||
       !this.currentSettings.stemModeActive ||
       this.audioEl.paused ||
+      this.audioEl.seeking ||
       !this.vocalBuffer ||
       !this.instrumentalBuffer
     ) {
       return;
     }
 
+    const rate = this.getEffectivePlaybackRate();
+    if (this.vocalSource && Math.abs(this.vocalSource.playbackRate.value - rate) > 0.001) {
+      this.vocalSource.playbackRate.value = rate;
+    }
+    if (
+      this.instrumentalSource &&
+      Math.abs(this.instrumentalSource.playbackRate.value - rate) > 0.001
+    ) {
+      this.instrumentalSource.playbackRate.value = rate;
+    }
+
     const elapsedSinceAnchor = Math.max(0, this.ctx.currentTime - this.stemAnchorCtxTime);
-    const stemExpectedTime = this.stemAnchorAudioTime + elapsedSinceAnchor;
+    const stemExpectedTime = this.stemAnchorAudioTime + elapsedSinceAnchor * rate;
     const elTime = this.audioEl.currentTime || 0;
-    if (Math.abs(stemExpectedTime - elTime) > 0.14) {
+    if (Math.abs(stemExpectedTime - elTime) > 0.08) {
       this.startStemSourcesAt(elTime);
     }
   }
@@ -573,6 +873,7 @@ export class LuminaAudioEngine {
     this.currentObjectUrl = url;
     this.audioEl.src = url;
     this.audioEl.load();
+    this.applyPlaybackSpeedAndPitchToEl();
     return url;
   }
 
@@ -761,10 +1062,18 @@ export class LuminaAudioEngine {
    */
   public setTheaterMixGains(songGain: number, mvGain: number, timeConstantSec = 0.018): void {
     if (!this.ctx) return;
-    const now = this.ctx.currentTime;
-    const tc = Math.max(0.005, timeConstantSec);
     const s = Math.max(0, Math.min(1, Number.isFinite(songGain) ? songGain : 1));
     const m = Math.max(0, Math.min(1, Number.isFinite(mvGain) ? mvGain : 0));
+    if (
+      Math.abs(s - this.lastSongMixGain) < 0.0005 &&
+      Math.abs(m - this.lastMvMixGain) < 0.0005
+    ) {
+      return;
+    }
+    this.lastSongMixGain = s;
+    this.lastMvMixGain = m;
+    const now = this.ctx.currentTime;
+    const tc = Math.max(0.005, timeConstantSec);
     this.songMixGain?.gain.setTargetAtTime(s, now, tc);
     this.mvInputGain?.gain.setTargetAtTime(m, now, tc);
   }
@@ -814,11 +1123,16 @@ export class LuminaAudioEngine {
     this.vocalGainNode?.gain.setTargetAtTime(vLevel, now, gainTc);
     this.instrumentalGainNode?.gain.setTargetAtTime(iLevel, now, gainTc);
 
-    if (useStems && !this.wasStemRouteActive && !this.audioEl.paused) {
-      this.startStemSourcesAt(this.audioEl.currentTime || 0);
+    if (useStems) {
+      this.clearStopStemTimer();
+      if ((!this.wasStemRouteActive || !this.stemsActivePlaying) && !this.audioEl.paused) {
+        this.startStemSourcesAt(this.audioEl.currentTime || 0);
+      }
     } else if (!useStems && this.wasStemRouteActive) {
       // Stop stem sources gracefully right after 25ms crossfade completes
-      window.setTimeout(() => {
+      this.clearStopStemTimer();
+      this.stopStemTimer = window.setTimeout(() => {
+        this.stopStemTimer = null;
         if (!this.currentSettings.stemModeActive || !this.hasLoadedStems) {
           this.stopStemSources();
         }
@@ -935,6 +1249,202 @@ export class LuminaAudioEngine {
         this.preGain?.gain.setTargetAtTime(1.0, now, tc);
       }
     }
+  }
+
+  private getEffectivePlaybackRate(): number {
+    const lab = this.currentLabSettings;
+    if (!lab.enabled) return 1;
+    if (lab.preservesPitch) {
+      return lab.playbackRate || 1;
+    }
+    const detuneFactor = Math.pow(2, (lab.fineTuneCents || 0) / 1200);
+    return Math.max(0.25, Math.min(4.0, (lab.playbackRate || 1) * detuneFactor));
+  }
+
+  private applyPlaybackSpeedAndPitchToEl(): void {
+    const lab = this.currentLabSettings;
+    const targetRate = this.getEffectivePlaybackRate();
+    const preserve = lab.enabled ? Boolean(lab.preservesPitch) : true;
+    const el = this.audioEl as HTMLAudioElement & {
+      preservesPitch?: boolean;
+      mozPreservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+    };
+    if (Math.abs((el.playbackRate || 1) - targetRate) > 0.001) {
+      el.playbackRate = targetRate;
+    }
+    el.preservesPitch = preserve;
+    el.mozPreservesPitch = preserve;
+    el.webkitPreservesPitch = preserve;
+
+    if (this.ctx) {
+      const detune = lab.enabled && lab.preservesPitch ? lab.fineTuneCents || 0 : 0;
+      if (this.vocalSource) {
+        this.vocalSource.playbackRate.setTargetAtTime(targetRate, this.ctx.currentTime, 0.02);
+        this.vocalSource.detune.setTargetAtTime(detune, this.ctx.currentTime, 0.02);
+      }
+      if (this.instrumentalSource) {
+        this.instrumentalSource.playbackRate.setTargetAtTime(targetRate, this.ctx.currentTime, 0.02);
+        this.instrumentalSource.detune.setTargetAtTime(detune, this.ctx.currentTime, 0.02);
+      }
+    }
+  }
+
+  private async ensureLabQuantizerWorklet(ctx: AudioContext): Promise<void> {
+    if (this.labQuantizerReady || this.labQuantizerLoading) return;
+    if (!ctx.audioWorklet || !this.labPostShaperGain || !this.labCompressor) return;
+    this.labQuantizerLoading = true;
+    let blobUrl: string | null = null;
+    try {
+      const blob = new Blob([LAB_QUANTIZER_WORKLET_CODE], {
+        type: 'application/javascript',
+      });
+      blobUrl = URL.createObjectURL(blob);
+      await ctx.audioWorklet.addModule(blobUrl);
+      const node = new AudioWorkletNode(ctx, 'lumina-lab-quantizer', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      this.labQuantizerWetGain = this.labQuantizerWetGain || ctx.createGain();
+      this.labQuantizerWetGain.gain.value = 0;
+      this.labPostShaperGain.connect(node);
+      node.connect(this.labQuantizerWetGain);
+      this.labQuantizerWetGain.connect(this.labCompressor);
+      this.labQuantizerNode = node;
+      this.labQuantizerReady = true;
+      this.applyMusicLabSettings(this.currentLabSettings);
+    } catch (err) {
+      console.warn('Music Lab quantizer worklet fallback:', err);
+    } finally {
+      this.labQuantizerLoading = false;
+      if (blobUrl) {
+        try {
+          URL.revokeObjectURL(blobUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  public applyMusicLabSettings(rawSettings: MusicLabSettings): void {
+    const settings = normalizeMusicLabSettings(rawSettings);
+    this.currentLabSettings = settings;
+    this.applyPlaybackSpeedAndPitchToEl();
+
+    if (!this.ctx) return;
+
+    const now = this.ctx.currentTime;
+    const tc = 0.025;
+    const active = Boolean(settings.enabled);
+
+    this.labBypassGain?.gain.setTargetAtTime(active ? 0 : 1, now, tc);
+    this.labWetGain?.gain.setTargetAtTime(active ? 1 : 0, now, tc);
+
+    if (!active) {
+      this.labQuantizerBypassGain?.gain.setTargetAtTime(1, now, tc);
+      this.labQuantizerWetGain?.gain.setTargetAtTime(0, now, tc);
+      return;
+    }
+
+    // Filters & Harmonic shaping
+    if (this.labHpFilter) {
+      this.labHpFilter.frequency.setTargetAtTime(settings.highpassHz, now, tc);
+      this.labHpFilter.Q.setTargetAtTime(settings.highpassQ, now, tc);
+    }
+    if (this.labLpFilter) {
+      this.labLpFilter.frequency.setTargetAtTime(settings.lowpassHz, now, tc);
+      this.labLpFilter.Q.setTargetAtTime(settings.lowpassQ, now, tc);
+    }
+    if (this.labSubHarmonicFilter) {
+      this.labSubHarmonicFilter.gain.setTargetAtTime(settings.subBassHarmonic * 0.11, now, tc);
+    }
+    if (this.labMidFocusFilter) {
+      this.labMidFocusFilter.frequency.setTargetAtTime(settings.midFocusFreqHz, now, tc);
+      this.labMidFocusFilter.gain.setTargetAtTime(settings.midFocusGainDb, now, tc);
+    }
+    if (this.labAirFilter) {
+      this.labAirFilter.gain.setTargetAtTime(settings.airPresenceGainDb, now, tc);
+    }
+
+    // Analog Tube Saturation Curve
+    if (this.labWaveShaper && Math.abs(settings.tubeDrive - this.lastLabTubeDrive) >= 0.5) {
+      this.lastLabTubeDrive = settings.tubeDrive;
+      this.labWaveShaper.curve = buildTubeSaturationCurve(settings.tubeDrive);
+    }
+
+    // Real-time Sample-Rate Decimation & Bit-Depth Quantizer
+    const needsQuantize =
+      settings.targetSampleRateHz < Math.min(48000, this.ctx.sampleRate - 200) ||
+      settings.bitDepth < 24;
+    if (needsQuantize && !this.labQuantizerReady) {
+      void this.ensureLabQuantizerWorklet(this.ctx);
+    }
+    if (this.labQuantizerReady && this.labQuantizerNode) {
+      const holdSamples = Math.max(
+        1,
+        Math.min(64, this.ctx.sampleRate / Math.max(6000, settings.targetSampleRateHz))
+      );
+      const params = this.labQuantizerNode.parameters as unknown as {
+        get(name: string): AudioParam | undefined;
+      };
+      params.get('holdSamples')?.setTargetAtTime(needsQuantize ? holdSamples : 1, now, tc);
+      params.get('bitDepth')?.setTargetAtTime(settings.bitDepth, now, tc);
+      params.get('ditherAmount')?.setTargetAtTime(settings.ditherAmount / 100, now, tc);
+      this.labQuantizerBypassGain?.gain.setTargetAtTime(needsQuantize ? 0 : 1, now, tc);
+      this.labQuantizerWetGain?.gain.setTargetAtTime(needsQuantize ? 1 : 0, now, tc);
+    } else {
+      this.labQuantizerBypassGain?.gain.setTargetAtTime(1, now, tc);
+      this.labQuantizerWetGain?.gain.setTargetAtTime(0, now, tc);
+    }
+
+    // Dynamics Compressor
+    if (this.labCompressor) {
+      this.labCompressor.threshold.setTargetAtTime(settings.compressorThresholdDb, now, tc);
+      this.labCompressor.ratio.setTargetAtTime(settings.compressorRatio, now, tc);
+      this.labCompressor.attack.setTargetAtTime(settings.compressorAttackMs / 1000, now, tc);
+      this.labCompressor.release.setTargetAtTime(settings.compressorReleaseMs / 1000, now, tc);
+    }
+
+    // M/S Stereo Width + Mono Fold + Right Phase + Haas Delay
+    const sideGain = settings.monoFold ? 0 : settings.labStereoWidth / 100;
+    this.labMidGain?.gain.setTargetAtTime(1, now, tc);
+    this.labSideGain?.gain.setTargetAtTime(sideGain, now, tc);
+    this.labPhaseInvertRightGain?.gain.setTargetAtTime(
+      settings.phaseInvertRight ? -1 : 1,
+      now,
+      tc
+    );
+    this.labHaasDelayR?.delayTime.setTargetAtTime(settings.haasDelayMs / 1000, now, tc);
+
+    // Feedback Echo
+    const echoMixRatio = settings.echoMix / 100;
+    this.labEchoDelay?.delayTime.setTargetAtTime(settings.echoDelayMs / 1000, now, tc);
+    this.labEchoFeedbackGain?.gain.setTargetAtTime(settings.echoFeedback / 100, now, tc);
+    this.labEchoWetGain?.gain.setTargetAtTime(echoMixRatio, now, tc);
+    this.labEchoDryGain?.gain.setTargetAtTime(1 - echoMixRatio * 0.25, now, tc);
+
+    // Convolution Hall Reverb
+    if (
+      this.labConvolver &&
+      Math.abs(settings.reverbDecaySec - this.lastLabReverbDecay) >= 0.25
+    ) {
+      this.lastLabReverbDecay = settings.reverbDecaySec;
+      this.labConvolver.buffer = this.createStereoImpulseResponse(
+        this.ctx,
+        settings.reverbDecaySec,
+        2.3
+      );
+    }
+    const revWet = settings.reverbWet / 100;
+    this.labReverbWetGain?.gain.setTargetAtTime(revWet, now, tc);
+    this.labReverbDryGain?.gain.setTargetAtTime(1 - revWet * 0.35, now, tc);
+
+    // Pan & Output Trim
+    this.labPanner?.pan.setTargetAtTime(settings.stereoPan / 100, now, tc);
+    const trimLinear = Math.pow(10, settings.outputTrimDb / 20);
+    this.labOutputTrimGain?.gain.setTargetAtTime(trimLinear, now, tc);
   }
 
   /**

@@ -10,14 +10,17 @@ import React, {
 import { audioEngine } from '../audio/AudioEngine';
 import { parseAudioFileToTrack } from '../services/audioMetadata';
 import {
+  activateStemVersion as activateStemVersionInDb,
   clearAllMusicData,
   deleteMvById,
   deletePlaylistById,
+  deleteStemVersion as deleteStemVersionInDb,
   deleteTrackById,
   deleteTrackStems,
   getAllMvMetas,
   getAllPlaylists,
   getAllStemMetas,
+  getAllStemVersionMetas,
   getAllTracks,
   getAudioBlob,
   getMvRecordById,
@@ -26,6 +29,7 @@ import {
   hasInitializedDemo,
   loadActiveAudioPresetId,
   loadAudioSettings,
+  loadMusicLabSettings,
   loadPendingMvTimelines,
   loadPersonalization,
   loadPlaybackPrefs,
@@ -37,6 +41,7 @@ import {
   requestPersistentStorage,
   saveActiveAudioPresetId,
   saveAudioSettings,
+  saveMusicLabSettings,
   savePersonalization,
   savePlaybackPrefs,
   savePlaylist,
@@ -49,6 +54,7 @@ import {
 } from '../services/storage';
 import {
   AudioDspSettings,
+  MusicLabSettings,
   MvMidBreakRange,
   MvTheaterPhase,
   NavPage,
@@ -65,12 +71,14 @@ import {
   TrackMvTimelineConfig,
   TrackStemsMeta,
 } from '../types/music';
+import { normalizeMusicLabSettings } from '../audio/musicLabMath';
 import {
   extractPaletteFromImage,
   resizeCoverToDataUrl,
 } from '../utils/colorExtractor';
 import {
   DEFAULT_AUDIO_SETTINGS,
+  DEFAULT_MUSIC_LAB_SETTINGS,
   DEFAULT_PALETTE,
   DEFAULT_PERSONALIZATION,
 } from '../utils/constants';
@@ -91,8 +99,52 @@ import {
   MvBlobResponseMessage,
   MvRemoteCommand,
   MvSyncSnapshot,
+  normalizeMidBreaks,
   probeVideoDuration,
 } from '../utils/mvTimeline';
+import {
+  classifyTimeJump,
+  JumpDirection,
+  MvTransitionKind,
+} from '../utils/motionTransitions';
+
+const MV_SKIP_PREFS_STORAGE_KEY = 'lumina_mv_skip_prefs_v1';
+
+type MvSkipPrefs = {
+  mvSkipIntro?: boolean;
+  mvSkipMidBreak?: boolean;
+  mvSkipOutro?: boolean;
+};
+
+function readPersistedMvSkipPrefs(): MvSkipPrefs {
+  try {
+    const raw = window.localStorage.getItem(MV_SKIP_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as MvSkipPrefs;
+    const out: MvSkipPrefs = {};
+    if (typeof parsed.mvSkipIntro === 'boolean') out.mvSkipIntro = parsed.mvSkipIntro;
+    if (typeof parsed.mvSkipMidBreak === 'boolean') out.mvSkipMidBreak = parsed.mvSkipMidBreak;
+    if (typeof parsed.mvSkipOutro === 'boolean') out.mvSkipOutro = parsed.mvSkipOutro;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedMvSkipPrefs(prefs: MvSkipPrefs): void {
+  try {
+    window.localStorage.setItem(
+      MV_SKIP_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        mvSkipIntro: Boolean(prefs.mvSkipIntro),
+        mvSkipMidBreak: Boolean(prefs.mvSkipMidBreak),
+        mvSkipOutro: Boolean(prefs.mvSkipOutro),
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const THEME_PALETTES: Record<string, TrackColorPalette> = {
   burgundy: {
@@ -118,6 +170,17 @@ const THEME_PALETTES: Record<string, TrackColorPalette> = {
   },
 };
 
+export type { MvTransitionKind };
+
+const NEUTRAL_THEATER_VISUAL = {
+  uiOpacity: 1,
+  isTheaterClarity: true,
+  skipLabel: null as string | null,
+  skipSubLabel: null as string | null,
+  songAudioGain: 1,
+  mvAudioGain: 0,
+};
+
 export interface PlaybackTimeContextValue {
   currentTime: number;
   duration: number;
@@ -129,6 +192,12 @@ export interface PlaybackTimeContextValue {
   mvSkipLabel: string | null;
   mvSkipSubLabel: string | null;
   mvTargetTime: number;
+  mvTransitionSeq: number;
+  mvTransitionKind: MvTransitionKind;
+  seekJumpSeq: number;
+  seekJumpDirection: JumpDirection;
+  seekJumpDeltaSec: number;
+  getExpectedMvTargetTime: () => number;
 }
 
 const PlaybackTimeContext = createContext<PlaybackTimeContextValue | null>(null);
@@ -224,6 +293,9 @@ interface MusicContextValue {
   playPlaylist: (playlistId: string, startTrackId?: string) => Promise<void>;
 
   // Settings & Saved Audio Presets
+  musicLabSettings: MusicLabSettings;
+  updateMusicLabSettings: (patch: Partial<MusicLabSettings>) => void;
+  resetMusicLabSettings: () => void;
   savedAudioPresets: SavedAudioPreset[];
   activeAudioPresetId: string | null;
   updateAudioSettings: (patch: Partial<AudioDspSettings>) => void;
@@ -236,6 +308,7 @@ interface MusicContextValue {
 
   // Stem Cache & Decoupled Playback Sync (task execution lives in TaskCenterContext)
   stemMetas: Record<string, TrackStemsMeta>;
+  stemVersionMetas: Record<string, TrackStemsMeta[]>;
   currentTrackStemMeta: TrackStemsMeta | null;
   separationEngineMode: SeparationEngineMode;
   setSeparationEngineMode: (mode: SeparationEngineMode) => void;
@@ -243,9 +316,10 @@ interface MusicContextValue {
     updatedTrackId?: string,
     autoEnableIfLoaded?: boolean
   ) => Promise<void>;
-  importTrackAndStemsToPlayer: (trackId: string) => Promise<void>;
+  importTrackAndStemsToPlayer: (trackId: string, versionId?: string) => Promise<void>;
+  activateStemVersion: (trackId: string, versionId: string) => Promise<void>;
   pauseMainPlayer: () => void;
-  removeTrackStems: (trackId: string) => Promise<void>;
+  removeTrackStems: (trackId: string, versionId?: string) => Promise<void>;
   reloadAllLibraryData: () => Promise<void>;
 
   // MV Library & Theater Timeline Sync
@@ -299,11 +373,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const [audioSettings, setAudioSettings] = useState<AudioDspSettings>(
     DEFAULT_AUDIO_SETTINGS
   );
+  const [musicLabSettings, setMusicLabSettings] = useState<MusicLabSettings>(
+    DEFAULT_MUSIC_LAB_SETTINGS
+  );
   const [savedAudioPresets, setSavedAudioPresets] = useState<SavedAudioPreset[]>([]);
   const [activeAudioPresetId, setActiveAudioPresetId] = useState<string | null>(null);
-  const [personalization, setPersonalization] = useState<PersonalizationSettings>(
-    DEFAULT_PERSONALIZATION
-  );
+  const [personalization, setPersonalization] = useState<PersonalizationSettings>(() => ({
+    ...DEFAULT_PERSONALIZATION,
+    ...readPersistedMvSkipPrefs(),
+  }));
 
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<string | null>(null);
@@ -311,6 +389,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [stemMetas, setStemMetas] = useState<Record<string, TrackStemsMeta>>({});
+  const [stemVersionMetas, setStemVersionMetas] = useState<Record<string, TrackStemsMeta[]>>({});
   const [separationEngineMode, setSeparationEngineMode] =
     useState<SeparationEngineMode>('auto');
 
@@ -324,6 +403,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const [mvPhaseTime, setMvPhaseTime] = useState(0);
   const [activeMidBreak, setActiveMidBreak] = useState<MvMidBreakRange | null>(null);
   const [standaloneMvConnected, setStandaloneMvConnected] = useState(false);
+  const [mvTransitionState, setMvTransitionState] = useState<{
+    seq: number;
+    kind: MvTransitionKind;
+  }>({ seq: 0, kind: 'none' });
+  const [seekJumpState, setSeekJumpState] = useState<{
+    seq: number;
+    direction: JumpDirection;
+    deltaSec: number;
+  }>({ seq: 0, direction: 'none', deltaSec: 0 });
 
   const toastTimerRef = useRef<number | null>(null);
   const loadedTrackIdRef = useRef<string | null>(null);
@@ -347,8 +435,74 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const theaterTransitionInFlightRef = useRef<boolean>(false);
   const pendingAutoplayUnlockRef = useRef<boolean>(false);
   const lastWatchdogPlayAtRef = useRef<number>(0);
+  const mvVideoElCacheRef = useRef<HTMLVideoElement | null>(null);
+  const cachedSortedBreaksRef = useRef<{
+    mvId: string | null;
+    rawRef: MvMidBreakRange[] | null;
+    sorted: MvMidBreakRange[];
+  }>({ mvId: null, rawRef: null, sorted: [] });
   const shufflePlayedIdsRef = useRef<Set<string>>(new Set());
   const shuffleHistoryRef = useRef<string[]>([]);
+
+  const triggerMvTransition = useCallback((kind: MvTransitionKind) => {
+    setMvTransitionState((prev) => ({ seq: prev.seq + 1, kind }));
+  }, []);
+
+  const dispatchMvPreJump = useCallback(
+    (videoEl: HTMLVideoElement | null, kind: MvTransitionKind) => {
+      if (!videoEl || kind === 'none') return;
+      try {
+        videoEl.dispatchEvent(
+          new CustomEvent('lumina-mv-pre-jump', { detail: { kind } })
+        );
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
+  const triggerSeekJump = useCallback((fromSec: number, toSec: number) => {
+    const cls = classifyTimeJump(fromSec, toSec, true);
+    if (cls.isSignificantJump) {
+      setSeekJumpState((prev) => ({
+        seq: prev.seq + 1,
+        direction: cls.direction,
+        deltaSec: cls.deltaSec,
+      }));
+    }
+    return cls;
+  }, []);
+
+  const getCachedMvVideoEl = useCallback((mvId?: string): HTMLVideoElement | null => {
+    const cached = mvVideoElCacheRef.current;
+    if (
+      cached &&
+      cached.isConnected &&
+      (!mvId || cached.dataset.luminaMvId === mvId)
+    ) {
+      return cached;
+    }
+    const found = document.querySelector(
+      'video[data-lumina-mv-stage="true"]'
+    ) as HTMLVideoElement | null;
+    mvVideoElCacheRef.current = found;
+    if (found && (!mvId || found.dataset.luminaMvId === mvId)) {
+      return found;
+    }
+    return null;
+  }, []);
+
+  const getCachedSortedMidBreaks = useCallback((mv: TrackMvRecord): MvMidBreakRange[] => {
+    const raw = mv.timeline.midBreaks || [];
+    const cache = cachedSortedBreaksRef.current;
+    if (cache.mvId === mv.id && cache.rawRef === raw) {
+      return cache.sorted;
+    }
+    const sorted = normalizeMidBreaks(raw);
+    cachedSortedBreaksRef.current = { mvId: mv.id, rawRef: raw, sorted };
+    return sorted;
+  }, []);
 
   const SHUFFLE_STORAGE_KEY = 'lumina_shuffle_history_v1';
 
@@ -450,6 +604,49 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   });
   stateRef.current = { tracks, queueIds, currentTrackId, shuffle, repeat };
 
+  const audioSettingsRef = useRef<AudioDspSettings>(audioSettings);
+  audioSettingsRef.current = audioSettings;
+  const stemMetasRef = useRef<Record<string, TrackStemsMeta>>(stemMetas);
+  stemMetasRef.current = stemMetas;
+  const stemLoadInFlightRef = useRef<{ trackId: string; promise: Promise<boolean> } | null>(null);
+
+  const ensureStemsLoaded = useCallback(async (trackId: string): Promise<boolean> => {
+    if (!trackId) return false;
+    if (loadedTrackIdRef.current !== trackId) return false;
+    if (
+      audioEngine.hasLoadedStems &&
+      audioEngine.loadedStemsTrackId === trackId
+    ) {
+      return true;
+    }
+    const existing = stemLoadInFlightRef.current;
+    if (existing && existing.trackId === trackId) {
+      return existing.promise;
+    }
+    let promise: Promise<boolean>;
+    promise = (async () => {
+      try {
+        const stems = await getTrackStems(trackId);
+        if (!stems || loadedTrackIdRef.current !== trackId) return false;
+        await audioEngine.loadStems(
+          trackId,
+          stems.vocalBlob,
+          stems.instrumentalBlob
+        );
+        return loadedTrackIdRef.current === trackId;
+      } catch (err) {
+        console.warn('Failed to lazy-load cached stems:', err);
+        return false;
+      } finally {
+        if (stemLoadInFlightRef.current?.trackId === trackId) {
+          stemLoadInFlightRef.current = null;
+        }
+      }
+    })();
+    stemLoadInFlightRef.current = { trackId, promise };
+    return promise;
+  }, []);
+
   const mvPrefsRef = useRef({
     mvBackgroundEnabled: personalization.mvBackgroundEnabled !== false,
     mvStandaloneOnly: Boolean(personalization.mvStandaloneOnly),
@@ -473,13 +670,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     timeline: TrackMvTimelineConfig,
     prefs: { mvSkipIntro: boolean; mvSkipMidBreak: boolean; mvSkipOutro: boolean }
   ): TrackMvTimelineConfig => {
-    if (!prefs.mvSkipIntro && !prefs.mvSkipMidBreak && !prefs.mvSkipOutro) {
+    if (!prefs.mvSkipIntro && !prefs.mvSkipOutro) {
       return timeline;
     }
     return {
       ...timeline,
       introEnabled: prefs.mvSkipIntro ? false : timeline.introEnabled,
-      midBreaks: prefs.mvSkipMidBreak ? [] : timeline.midBreaks,
       outroEnabled: prefs.mvSkipOutro ? false : timeline.outroEnabled,
     };
   };
@@ -598,20 +794,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       setCurrentTime(0);
       setDuration(track.duration || 0);
 
-      // Hydrate cached AI-separated stems if available for this track
-      getTrackStems(track.id)
-        .then((stems) => {
-          if (stems && loadedTrackIdRef.current === track.id) {
-            return audioEngine.loadStems(
-              track.id,
-              stems.vocalBlob,
-              stems.instrumentalBlob
-            );
-          }
-        })
-        .catch((err) => {
-          console.warn('Failed to hydrate cached stems:', err);
-        });
+      // Lazy-load AI-separated stems ONLY when dual-stem playback mode is active
+      // (avoids reading & decoding 100-300 MB of FLAC/WAV PCM on every normal track switch)
+      if (audioSettingsRef.current.stemModeActive && stemMetasRef.current[track.id]) {
+        void ensureStemsLoaded(track.id);
+      }
 
       if (autoplay && !options?.suppressAutoplay) {
         try {
@@ -623,7 +810,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       }
     },
-    [showToast]
+    [showToast, ensureStemsLoaded]
   );
 
   const playTrackById = useCallback(
@@ -958,25 +1145,48 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   useEffect(() => {
     let cancelled = false;
     async function init() {
-      const [loadedAudio, loadedPers, loadedPrefs, loadedPresets, loadedPresetId] =
-        await Promise.all([
-          loadAudioSettings(),
-          loadPersonalization(),
-          loadPlaybackPrefs(),
-          loadSavedAudioPresets(),
-          loadActiveAudioPresetId(),
-        ]);
+      const [
+        loadedAudio,
+        loadedLab,
+        loadedPers,
+        loadedPrefs,
+        loadedPresets,
+        loadedPresetId,
+      ] = await Promise.all([
+        loadAudioSettings(),
+        loadMusicLabSettings(),
+        loadPersonalization(),
+        loadPlaybackPrefs(),
+        loadSavedAudioPresets(),
+        loadActiveAudioPresetId(),
+      ]);
       if (cancelled) return;
 
+      audioSettingsRef.current = loadedAudio;
       setAudioSettings(loadedAudio);
       audioEngine.applySettings(loadedAudio);
+      setMusicLabSettings(loadedLab);
+      audioEngine.applyMusicLabSettings(loadedLab);
       setSavedAudioPresets(loadedPresets);
       setActiveAudioPresetId(
         loadedPresetId && loadedPresets.some((p) => p.id === loadedPresetId)
           ? loadedPresetId
           : null
       );
-      setPersonalization(loadedPers);
+      const localSkipPrefs = readPersistedMvSkipPrefs();
+      const mergedPers: PersonalizationSettings = {
+        ...loadedPers,
+        ...localSkipPrefs,
+      };
+      setPersonalization(mergedPers);
+      // Ensure IndexedDB stays aligned with any localStorage-saved skip choice
+      if (
+        (localSkipPrefs.mvSkipIntro !== undefined && localSkipPrefs.mvSkipIntro !== loadedPers.mvSkipIntro) ||
+        (localSkipPrefs.mvSkipMidBreak !== undefined && localSkipPrefs.mvSkipMidBreak !== loadedPers.mvSkipMidBreak) ||
+        (localSkipPrefs.mvSkipOutro !== undefined && localSkipPrefs.mvSkipOutro !== loadedPers.mvSkipOutro)
+      ) {
+        savePersonalization(mergedPers).catch(() => {});
+      }
       setVolumeState(loadedPrefs.volume);
       setMuted(loadedPrefs.muted);
       setShuffle(loadedPrefs.shuffle);
@@ -1000,18 +1210,29 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       if (cancelled) return;
-      const [existingPlaylists, existingStemMetas, existingMvMetas, existingPendingMvs] =
-        await Promise.all([
-          getAllPlaylists(),
-          getAllStemMetas(),
-          getAllMvMetas(),
-          loadPendingMvTimelines(),
-        ]);
+      const [
+        existingPlaylists,
+        existingStemMetas,
+        existingStemVersions,
+        existingMvMetas,
+        existingPendingMvs,
+      ] = await Promise.all([
+        getAllPlaylists(),
+        getAllStemMetas(),
+        getAllStemVersionMetas(),
+        getAllMvMetas(),
+        loadPendingMvTimelines(),
+      ]);
       if (cancelled) return;
 
       const metaMap: Record<string, TrackStemsMeta> = {};
       for (const m of existingStemMetas) {
         metaMap[m.trackId] = m;
+      }
+      const versionMap: Record<string, TrackStemsMeta[]> = {};
+      for (const vm of existingStemVersions) {
+        if (!versionMap[vm.trackId]) versionMap[vm.trackId] = [];
+        versionMap[vm.trackId].push(vm);
       }
 
       const mvCountMap: Record<string, number> = {};
@@ -1021,7 +1242,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
 
       setTracks(existingTracks);
       setPlaylists(existingPlaylists);
+      stemMetasRef.current = metaMap;
       setStemMetas(metaMap);
+      setStemVersionMetas(versionMap);
       setAllMvCountByTrack(mvCountMap);
       setPendingMvTimelines(existingPendingMvs);
       setQueueIds(existingTracks.map((t) => t.id));
@@ -1080,7 +1303,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     };
     const onTimeUpdate = () => {
       if (audioEngine.isPriming) return;
-      setCurrentTime(el.currentTime || 0);
+      audioEngine.syncStemsIfNeeded();
+      const nextT = el.currentTime || 0;
+      setCurrentTime((prev) => (Math.abs(nextT - prev) >= 0.04 ? nextT : prev));
     };
     const onLoadedMeta = () => {
       if (Number.isFinite(el.duration) && el.duration > 0) {
@@ -1100,7 +1325,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         const curMv = computeSyncedMvTime(
           audioDur,
           mv.timeline,
-          completedBreakIdsRef.current
+          completedBreakIdsRef.current,
+          Boolean(mvPrefsRef.current.mvSkipMidBreak)
         );
         const outroEnd = mv.timeline.outroEndSec || mv.durationSec || 0;
         if (outroEnd > curMv + 0.5) {
@@ -1250,13 +1476,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       let phaseTransitioned = false;
 
       if (phase === 'intro' && mv) {
-        const videoEl = document.querySelector(
-          'video[data-lumina-mv-stage="true"]'
-        ) as HTMLVideoElement | null;
-        const isCurrentMvEl =
-          videoEl !== null && videoEl.dataset.luminaMvId === mv.id;
+        const videoEl = getCachedMvVideoEl(mv.id);
         const rawVideoT =
-          isCurrentMvEl &&
+          videoEl &&
           !videoEl.paused &&
           !videoEl.seeking &&
           videoEl.readyState >= 2 &&
@@ -1280,19 +1502,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           setMvPhaseTime(endSec);
           void resumeSongAudioAfterTheaterPhase(0);
           phaseTransitioned = true;
-        } else if (now - lastUiSync >= 100) {
+        } else if (now - lastUiSync >= 120) {
           lastUiSync = now;
           setMvPhaseTime(nextMvT);
         }
       } else if (phase === 'mid-break' && mv && activeMidBreakRef.current) {
         const brk = activeMidBreakRef.current;
-        const videoEl = document.querySelector(
-          'video[data-lumina-mv-stage="true"]'
-        ) as HTMLVideoElement | null;
-        const isCurrentMvEl =
-          videoEl !== null && videoEl.dataset.luminaMvId === mv.id;
+        const videoEl = getCachedMvVideoEl(mv.id);
         const rawVideoT =
-          isCurrentMvEl &&
+          videoEl &&
           !videoEl.paused &&
           videoEl.readyState >= 2 &&
           Number.isFinite(videoEl.currentTime)
@@ -1316,18 +1534,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           setMvPhaseTime(brk.mvEndSec);
           void resumeSongAudioAfterTheaterPhase(brk.audioTriggerSec + 0.01);
           phaseTransitioned = true;
-        } else if (now - lastUiSync >= 100) {
+        } else if (now - lastUiSync >= 120) {
           lastUiSync = now;
           setMvPhaseTime(nextMvT);
         }
       } else if (phase === 'outro' && mv) {
-        const videoEl = document.querySelector(
-          'video[data-lumina-mv-stage="true"]'
-        ) as HTMLVideoElement | null;
-        const isCurrentMvEl =
-          videoEl !== null && videoEl.dataset.luminaMvId === mv.id;
+        const videoEl = getCachedMvVideoEl(mv.id);
         const rawVideoT =
-          isCurrentMvEl &&
+          videoEl &&
           !videoEl.paused &&
           videoEl.readyState >= 2 &&
           Number.isFinite(videoEl.currentTime)
@@ -1346,7 +1560,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           playNext(false);
           return;
         }
-        if (now - lastUiSync >= 100) {
+        if (now - lastUiSync >= 120) {
           lastUiSync = now;
           setMvPhaseTime(nextMvT);
         }
@@ -1364,47 +1578,81 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           void resumeSongAudioAfterTheaterPhase(audioEngine.element.currentTime || 0);
         }
 
-        if (
-          mv &&
-          mvPrefsRef.current.mvBackgroundEnabled &&
-          !mvPrefsRef.current.mvSkipMidBreak
-        ) {
+        if (mv && mvPrefsRef.current.mvBackgroundEnabled) {
           const audioT = audioEngine.element.currentTime || 0;
-          const brk = findTriggeredMidBreak(
-            audioT,
-            mv.timeline,
-            completedBreakIdsRef.current
-          );
-          if (brk) {
-            audioEngine.setTheaterMixGains(0, 1, 0.012);
-            audioEngine.pause();
-            if (Math.abs((audioEngine.element.currentTime || 0) - brk.audioTriggerSec) > 0.12) {
-              audioEngine.seek(brk.audioTriggerSec);
+          if (mvPrefsRef.current.mvSkipMidBreak) {
+            const sortedBreaks = getCachedSortedMidBreaks(mv);
+            let skippedAny = false;
+            let jumpEndMvSec = -1;
+            for (const brk of sortedBreaks) {
+              if (!completedBreakIdsRef.current.has(brk.id) && audioT >= brk.audioTriggerSec - 0.04) {
+                completedBreakIdsRef.current.add(brk.id);
+                skippedAny = true;
+                jumpEndMvSec = Math.max(jumpEndMvSec, brk.mvEndSec);
+              }
             }
-            const videoEl = document.querySelector(
-              'video[data-lumina-mv-stage="true"]'
-            ) as HTMLVideoElement | null;
-            const actualVideoT =
-              videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : NaN;
-            const entryMvT =
-              Number.isFinite(actualVideoT) &&
-              Math.abs(actualVideoT - brk.mvStartSec) < 0.35
-                ? actualVideoT
-                : brk.mvStartSec;
-            setCurrentTime(brk.audioTriggerSec);
-            mvPhaseRef.current = 'mid-break';
-            activeMidBreakRef.current = brk;
-            mvPhaseTimeRef.current = entryMvT;
-            setMvPhase('mid-break');
-            setActiveMidBreak(brk);
-            setMvPhaseTime(entryMvT);
-            setIsPlaying(true);
-            phaseTransitioned = true;
+            if (skippedAny) {
+              const alignedMvT = computeSyncedMvTime(
+                audioT,
+                mv.timeline,
+                completedBreakIdsRef.current,
+                true
+              );
+              const directMvTarget = Math.max(jumpEndMvSec, alignedMvT);
+              const videoEl = getCachedMvVideoEl(mv.id);
+              dispatchMvPreJump(videoEl, 'skip-mid');
+              if (videoEl && Number.isFinite(directMvTarget)) {
+                const maxDur =
+                  Number.isFinite(videoEl.duration) && videoEl.duration > 0.5
+                    ? Math.max(0, videoEl.duration - 0.12)
+                    : directMvTarget;
+                try {
+                  videoEl.currentTime = Math.min(directMvTarget, maxDur);
+                } catch {
+                  // ignore if metadata not ready
+                }
+              }
+              mvPhaseTimeRef.current = directMvTarget;
+              audioEngine.setTheaterMixGains(1, 0, 0.015);
+              setCurrentTime(audioT);
+              triggerMvTransition('skip-mid');
+              phaseTransitioned = true;
+            }
+          } else {
+            const brk = findTriggeredMidBreak(
+              audioT,
+              mv.timeline,
+              completedBreakIdsRef.current
+            );
+            if (brk) {
+              audioEngine.setTheaterMixGains(0, 1, 0.012);
+              audioEngine.pause();
+              if (Math.abs((audioEngine.element.currentTime || 0) - brk.audioTriggerSec) > 0.12) {
+                audioEngine.seek(brk.audioTriggerSec);
+              }
+              const videoEl = getCachedMvVideoEl(mv.id);
+              const actualVideoT =
+                videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : NaN;
+              const entryMvT =
+                Number.isFinite(actualVideoT) &&
+                Math.abs(actualVideoT - brk.mvStartSec) < 0.35
+                  ? actualVideoT
+                  : brk.mvStartSec;
+              setCurrentTime(brk.audioTriggerSec);
+              mvPhaseRef.current = 'mid-break';
+              activeMidBreakRef.current = brk;
+              mvPhaseTimeRef.current = entryMvT;
+              setMvPhase('mid-break');
+              setActiveMidBreak(brk);
+              setMvPhaseTime(entryMvT);
+              setIsPlaying(true);
+              phaseTransitioned = true;
+            }
           }
         }
       }
 
-      // Apply 60fps smooth equal-power crossfade gains directly on AudioEngine GainNodes
+      // Apply smooth equal-power crossfade gains directly on AudioEngine GainNodes
       if (mv && mvPrefsRef.current.mvBackgroundEnabled) {
         const elDur =
           Number.isFinite(audioEngine.element.duration) && audioEngine.element.duration > 0
@@ -1432,20 +1680,22 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
           completedBreakIds: completedBreakIdsRef.current,
           outroStartMvSec: outroStartMvSecRef.current,
           allowIntroTailCrossfade: allowIntroTailCrossfadeRef.current,
+          skipAllMidBreaks: Boolean(mvPrefsRef.current.mvSkipMidBreak),
+          skipOutro: Boolean(mvPrefsRef.current.mvSkipOutro),
         });
         audioEngine.setTheaterMixGains(vis.songAudioGain, vis.mvAudioGain, 0.015);
 
-        // During crossfade overlaps in normal phase, throttle React currentTime updates (~10fps)
+        // During crossfade overlaps in normal phase, throttle React currentTime updates (~8fps)
         // to avoid re-render storms while Web Audio GainNodes ramp smoothly at audio rate
         const inCrossfade =
           mvPhaseRef.current === 'normal' &&
           vis.mvAudioGain > 0.002 &&
           vis.songAudioGain < 0.998;
-        if (inCrossfade && now - lastCrossfadeUiSync >= 100) {
+        if (inCrossfade && now - lastCrossfadeUiSync >= 120) {
           lastCrossfadeUiSync = now;
           setCurrentTime(liveAudioT);
         }
-        if (phaseTransitioned || (inCrossfade && now - lastLiveSnapAtRef.current >= 100)) {
+        if (phaseTransitioned || (inCrossfade && now - lastLiveSnapAtRef.current >= 120)) {
           lastLiveSnapAtRef.current = now;
           publishMvSyncSnapshotRef.current?.();
         }
@@ -1463,48 +1713,74 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     // Keep intro/mid-break/outro transitions firing on time even if main tab is backgrounded (e.g. standalone MV window)
     bgTimerId = window.setInterval(() => {
       const now = performance.now();
-      if (now - lastStamp >= 110) {
+      if (now - lastStamp >= 140) {
         stepClock(now);
       }
-    }, 140);
+    }, 180);
 
     return () => {
       cancelAnimationFrame(rafId);
       window.clearInterval(bgTimerId);
     };
-  }, [isPlaying, playNext, resumeSongAudioAfterTheaterPhase]);
+  }, [
+    isPlaying,
+    playNext,
+    resumeSongAudioAfterTheaterPhase,
+    getCachedMvVideoEl,
+    getCachedSortedMidBreaks,
+    triggerMvTransition,
+  ]);
 
-  const seekTo = useCallback((timeSec: number) => {
-    audioEngine.resumeContext().catch(() => {});
-    const mv = activeMvRef.current;
-    allowIntroTailCrossfadeRef.current = false;
-    normalEnteredAtPerfRef.current = performance.now();
-    if (mvPhaseRef.current !== 'normal') {
-      mvPhaseRef.current = 'normal';
-      setMvPhase('normal');
-      setActiveMidBreak(null);
-    }
-    if (mv) {
-      completedBreakIdsRef.current = getCompletedBreakIdsForAudioSeek(
-        timeSec,
-        mv.timeline
-      );
-      introDoneForPlayRef.current = true;
-    }
-    audioEngine.seek(timeSec);
-    setCurrentTime(timeSec);
-    audioEngine.setTheaterMixGains(1, 0, 0.012);
-  }, []);
+  const seekTo = useCallback(
+    (timeSec: number) => {
+      audioEngine.resumeContext().catch(() => {});
+      const mv = activeMvRef.current;
+      const prevT = audioEngine.element.currentTime || 0;
+      if (mvPhaseRef.current === 'normal' && Math.abs(timeSec - prevT) < 0.08) {
+        return;
+      }
+      const jumpCls = triggerSeekJump(prevT, timeSec);
+      allowIntroTailCrossfadeRef.current = false;
+      normalEnteredAtPerfRef.current = performance.now();
+      if (mvPhaseRef.current !== 'normal') {
+        mvPhaseRef.current = 'normal';
+        setMvPhase('normal');
+        setActiveMidBreak(null);
+      }
+      if (mv) {
+        completedBreakIdsRef.current = getCompletedBreakIdsForAudioSeek(
+          timeSec,
+          mv.timeline
+        );
+        introDoneForPlayRef.current = true;
+        if (jumpCls.isSignificantJump && mvPrefsRef.current.mvBackgroundEnabled) {
+          dispatchMvPreJump(getCachedMvVideoEl(mv.id), 'seek');
+          triggerMvTransition('seek');
+        }
+      }
+      audioEngine.seek(timeSec);
+      setCurrentTime(timeSec);
+      audioEngine.setTheaterMixGains(1, 0, 0.04);
+    },
+    [dispatchMvPreJump, getCachedMvVideoEl, triggerMvTransition, triggerSeekJump]
+  );
 
   const seekMvTimeline = useCallback(
     (mvTimeSec: number) => {
       audioEngine.resumeContext().catch(() => {});
       const mv = activeMvRef.current;
+      const prevMvT = mvPhaseTimeRef.current || 0;
+      const prevAudioT = audioEngine.element.currentTime || 0;
       const targetMvT = Math.max(0, Number.isFinite(mvTimeSec) ? mvTimeSec : 0);
       if (!mv) {
+        triggerSeekJump(prevAudioT, targetMvT);
         audioEngine.seek(targetMvT);
         setCurrentTime(targetMvT);
         return;
+      }
+      if (mvPrefsRef.current.mvBackgroundEnabled && Math.abs(targetMvT - prevMvT) >= 4) {
+        dispatchMvPreJump(getCachedMvVideoEl(mv.id), 'seek');
+        triggerMvTransition('seek');
       }
 
     const tl = mv.timeline;
@@ -1603,13 +1879,14 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     setMvPhase('normal');
     setActiveMidBreak(null);
     setMvPhaseTime(targetMvT);
+    triggerSeekJump(prevAudioT, clampedAudioT);
     audioEngine.seek(clampedAudioT);
     setCurrentTime(clampedAudioT);
-    audioEngine.setTheaterMixGains(1, 0, 0.012);
+    audioEngine.setTheaterMixGains(1, 0, 0.04);
     if (isPlayingRef.current && audioEngine.element.paused) {
       void resumeSongAudioAfterTheaterPhase(clampedAudioT);
     }
-  }, [resumeSongAudioAfterTheaterPhase]);
+  }, [dispatchMvPreJump, getCachedMvVideoEl, resumeSongAudioAfterTheaterPhase, triggerMvTransition, triggerSeekJump]);
 
   const setVolume = useCallback(
     (vol: number) => {
@@ -1899,6 +2176,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         delete copy[id];
         return copy;
       });
+      setStemVersionMetas((prev) => {
+        if (!prev[id]) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      });
       setQueueIds((prev) => prev.filter((qId) => qId !== id));
       shuffleHistoryRef.current = shuffleHistoryRef.current.filter(
         (hId) => hId !== id
@@ -2101,6 +2384,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     setTracks([]);
     setPlaylists([]);
     setStemMetas({});
+    setStemVersionMetas({});
     setTrackMvs([]);
     setAllMvCountByTrack({});
     setActiveMv(null);
@@ -2206,14 +2490,40 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   // Settings updates & Saved Audio Presets
-  const updateAudioSettings = useCallback((patch: Partial<AudioDspSettings>) => {
-    setAudioSettings((prev) => {
-      const next = normalizeAudioSettings({ ...prev, ...patch });
-      audioEngine.applySettings(next);
-      saveAudioSettings(next).catch(() => {});
+  const updateMusicLabSettings = useCallback((patch: Partial<MusicLabSettings>) => {
+    setMusicLabSettings((prev) => {
+      const next = normalizeMusicLabSettings({ ...prev, ...patch });
+      audioEngine.applyMusicLabSettings(next);
+      saveMusicLabSettings(next).catch(() => {});
       return next;
     });
   }, []);
+
+  const resetMusicLabSettings = useCallback(() => {
+    setMusicLabSettings(DEFAULT_MUSIC_LAB_SETTINGS);
+    audioEngine.applyMusicLabSettings(DEFAULT_MUSIC_LAB_SETTINGS);
+    saveMusicLabSettings(DEFAULT_MUSIC_LAB_SETTINGS).catch(() => {});
+    showToast('音乐实验室全部声学参数已重置归零');
+  }, [showToast]);
+
+  const updateAudioSettings = useCallback(
+    (patch: Partial<AudioDspSettings>) => {
+      if (patch.stemModeActive) {
+        audioEngine.resumeContext().catch(() => {});
+        const activeId = loadedTrackIdRef.current;
+        if (activeId && stemMetasRef.current[activeId]) {
+          void ensureStemsLoaded(activeId);
+        }
+      }
+      setAudioSettings((prev) => {
+        const next = normalizeAudioSettings({ ...prev, ...patch });
+        audioEngine.applySettings(next);
+        saveAudioSettings(next).catch(() => {});
+        return next;
+      });
+    },
+    [ensureStemsLoaded]
+  );
 
   const resetAudioSettings = useCallback(() => {
     setAudioSettings(DEFAULT_AUDIO_SETTINGS);
@@ -2325,6 +2635,17 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
               }
             : prev.liquidTypography || DEFAULT_PERSONALIZATION.liquidTypography,
         };
+        if (
+          patch.mvSkipIntro !== undefined ||
+          patch.mvSkipMidBreak !== undefined ||
+          patch.mvSkipOutro !== undefined
+        ) {
+          writePersistedMvSkipPrefs({
+            mvSkipIntro: next.mvSkipIntro,
+            mvSkipMidBreak: next.mvSkipMidBreak,
+            mvSkipOutro: next.mvSkipOutro,
+          });
+        }
         savePersonalization(next).catch(() => {});
         return next;
       });
@@ -2334,46 +2655,78 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const refreshStemMetas = useCallback(
     async (updatedTrackId?: string, autoEnableIfLoaded = false) => {
-      const metas = await getAllStemMetas();
+      const [metas, versions] = await Promise.all([
+        getAllStemMetas(),
+        getAllStemVersionMetas(),
+      ]);
       const metaMap: Record<string, TrackStemsMeta> = {};
       for (const m of metas) {
         metaMap[m.trackId] = m;
       }
+      const versionMap: Record<string, TrackStemsMeta[]> = {};
+      for (const vm of versions) {
+        if (!versionMap[vm.trackId]) versionMap[vm.trackId] = [];
+        versionMap[vm.trackId].push(vm);
+      }
+      stemMetasRef.current = metaMap;
       setStemMetas(metaMap);
+      setStemVersionMetas(versionMap);
 
-      if (updatedTrackId && loadedTrackIdRef.current === updatedTrackId) {
-        const record = await getTrackStems(updatedTrackId);
-        if (record && loadedTrackIdRef.current === updatedTrackId) {
-          await audioEngine.loadStems(
-            updatedTrackId,
-            record.vocalBlob,
-            record.instrumentalBlob
-          );
-          if (autoEnableIfLoaded) {
-            setAudioSettings((prev) => {
-              const next = { ...prev, stemModeActive: true };
-              audioEngine.applySettings(next);
-              saveAudioSettings(next).catch(() => {});
-              return next;
-            });
-          }
+      const shouldHydrate =
+        Boolean(updatedTrackId) &&
+        loadedTrackIdRef.current === updatedTrackId &&
+        (autoEnableIfLoaded || audioSettingsRef.current.stemModeActive);
+
+      if (shouldHydrate && updatedTrackId) {
+        if (autoEnableIfLoaded) {
+          audioEngine.clearStems();
+        }
+        const ok = await ensureStemsLoaded(updatedTrackId);
+        if (ok && autoEnableIfLoaded && loadedTrackIdRef.current === updatedTrackId) {
+          audioEngine.resumeContext().catch(() => {});
+          setAudioSettings((prev) => {
+            const next = { ...prev, stemModeActive: true };
+            audioEngine.applySettings(next);
+            saveAudioSettings(next).catch(() => {});
+            return next;
+          });
         }
       }
     },
-    []
+    [ensureStemsLoaded]
+  );
+
+  const activateStemVersion = useCallback(
+    async (trackId: string, versionId: string) => {
+      const activated = await activateStemVersionInDb(trackId, versionId);
+      if (!activated) {
+        showToast('未找到该分离版本的音轨数据');
+        return;
+      }
+      if (loadedTrackIdRef.current === trackId) {
+        audioEngine.clearStems();
+      }
+      await refreshStemMetas(trackId, loadedTrackIdRef.current === trackId);
+      showToast(`已切换启用分离版本：${activated.modelName}`);
+    },
+    [refreshStemMetas, showToast]
   );
 
   const importTrackAndStemsToPlayer = useCallback(
-    async (trackId: string) => {
+    async (trackId: string, versionId?: string) => {
       const target = stateRef.current.tracks.find((t) => t.id === trackId);
       if (!target) {
         showToast('未在曲库中找到该任务对应的歌曲');
         return;
       }
+      if (versionId) {
+        await activateStemVersionInDb(trackId, versionId);
+        audioEngine.clearStems();
+        await refreshStemMetas();
+      }
       await playTrackById(trackId);
-      const stems = await getTrackStems(trackId);
-      if (stems && loadedTrackIdRef.current === trackId) {
-        await audioEngine.loadStems(trackId, stems.vocalBlob, stems.instrumentalBlob);
+      const ok = await ensureStemsLoaded(trackId);
+      if (ok && loadedTrackIdRef.current === trackId) {
         setAudioSettings((prev) => {
           const next = { ...prev, stemModeActive: true };
           audioEngine.applySettings(next);
@@ -2382,9 +2735,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         });
       }
       setActivePage('player');
-      showToast(`已将「${target.title}」及分离音轨导入播放器`);
+      showToast(`已将「${target.title}」及所选分离音轨导入播放器`);
     },
-    [playTrackById, showToast]
+    [ensureStemsLoaded, playTrackById, refreshStemMetas, showToast]
   );
 
   const pauseMainPlayer = useCallback(() => {
@@ -2396,6 +2749,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   const reloadAllLibraryData = useCallback(async () => {
     const [
       loadedAudio,
+      loadedLab,
       loadedPresets,
       loadedPresetId,
       loadedPers,
@@ -2403,10 +2757,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       allTracks,
       allPlaylists,
       allMetas,
+      allVersions,
       allMvMetas,
       pendingMvs,
     ] = await Promise.all([
       loadAudioSettings(),
+      loadMusicLabSettings(),
       loadSavedAudioPresets(),
       loadActiveAudioPresetId(),
       loadPersonalization(),
@@ -2414,18 +2770,26 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       getAllTracks(),
       getAllPlaylists(),
       getAllStemMetas(),
+      getAllStemVersionMetas(),
       getAllMvMetas(),
       loadPendingMvTimelines(),
     ]);
 
     setAudioSettings(loadedAudio);
     audioEngine.applySettings(loadedAudio);
+    setMusicLabSettings(loadedLab);
+    audioEngine.applyMusicLabSettings(loadedLab);
     setSavedAudioPresets(loadedPresets);
     setActiveAudioPresetId(
       loadedPresetId && loadedPresets.some((p) => p.id === loadedPresetId)
         ? loadedPresetId
         : null
     );
+    writePersistedMvSkipPrefs({
+      mvSkipIntro: loadedPers.mvSkipIntro,
+      mvSkipMidBreak: loadedPers.mvSkipMidBreak,
+      mvSkipOutro: loadedPers.mvSkipOutro,
+    });
     setPersonalization(loadedPers);
     setVolumeState(loadedPrefs.volume);
     setMuted(loadedPrefs.muted);
@@ -2437,6 +2801,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     for (const m of allMetas) {
       metaMap[m.trackId] = m;
     }
+    const versionMap: Record<string, TrackStemsMeta[]> = {};
+    for (const vm of allVersions) {
+      if (!versionMap[vm.trackId]) versionMap[vm.trackId] = [];
+      versionMap[vm.trackId].push(vm);
+    }
 
     const mvCountMap: Record<string, number> = {};
     for (const mv of allMvMetas) {
@@ -2445,7 +2814,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
 
     setTracks(allTracks);
     setPlaylists(allPlaylists);
+    stemMetasRef.current = metaMap;
     setStemMetas(metaMap);
+    setStemVersionMetas(versionMap);
     setAllMvCountByTrack(mvCountMap);
     setPendingMvTimelines(pendingMvs);
     setQueueIds(allTracks.map((t) => t.id));
@@ -2468,9 +2839,31 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [loadBlobIntoEngine, syncTrackMvsForTrack]);
 
   const removeTrackStems = useCallback(
-    async (trackId: string) => {
+    async (trackId: string, versionId?: string) => {
+      if (versionId) {
+        const { nextActiveMeta } = await deleteStemVersionInDb(trackId, versionId);
+        if (loadedTrackIdRef.current === trackId) {
+          audioEngine.clearStems();
+        }
+        await refreshStemMetas(trackId, false);
+        if (!nextActiveMeta && loadedTrackIdRef.current === trackId) {
+          updateAudioSettings({ stemModeActive: false });
+        }
+        showToast(
+          nextActiveMeta
+            ? `已删除该分离版本，已自动切换至「${nextActiveMeta.modelName}」`
+            : '已删除该分离版本音轨缓存'
+        );
+        return;
+      }
+
       await deleteTrackStems(trackId);
       setStemMetas((prev) => {
+        const copy = { ...prev };
+        delete copy[trackId];
+        return copy;
+      });
+      setStemVersionMetas((prev) => {
         const copy = { ...prev };
         delete copy[trackId];
         return copy;
@@ -2479,9 +2872,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
         audioEngine.clearStems();
         updateAudioSettings({ stemModeActive: false });
       }
-      showToast('已清除该曲目的分离音轨缓存');
+      showToast('已清除该曲目的全部分离音轨缓存');
     },
-    [showToast, updateAudioSettings]
+    [refreshStemMetas, showToast, updateAudioSettings]
   );
 
   // Sync native Fullscreen API & Escape key cleanly while keeping Browser Fullscreen decoupled from Feature Fullscreen
@@ -2808,11 +3201,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     async (trackId: string, mvId: string) => {
       await setActiveTrackMv(trackId, mvId);
       if (currentTrackId === trackId) {
+        triggerMvTransition('switch');
         await syncTrackMvsForTrack(trackId);
       }
       showToast('已切换当前歌曲的激活 MV 版本');
     },
-    [currentTrackId, showToast, syncTrackMvsForTrack]
+    [currentTrackId, showToast, syncTrackMvsForTrack, triggerMvTransition]
   );
 
   const mvSaveTimersRef = useRef<Record<string, number>>({});
@@ -2897,13 +3291,36 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       allowIntroTailCrossfadeRef.current = false;
       mvPhaseRef.current = 'normal';
       normalEnteredAtPerfRef.current = performance.now();
+      const targetMvT = mv
+        ? computeSyncedMvTime(
+            0,
+            mv.timeline,
+            completedBreakIdsRef.current,
+            Boolean(mvPrefsRef.current.mvSkipMidBreak)
+          )
+        : 0;
+      mvPhaseTimeRef.current = targetMvT;
+      if (mv) {
+        const videoEl = getCachedMvVideoEl(mv.id);
+        dispatchMvPreJump(videoEl, 'skip-intro');
+        if (videoEl && Number.isFinite(targetMvT)) {
+          const maxDur =
+            Number.isFinite(videoEl.duration) && videoEl.duration > 0.5
+              ? Math.max(0, videoEl.duration - 0.12)
+              : targetMvT;
+          try {
+            videoEl.currentTime = Math.min(targetMvT, maxDur);
+          } catch {
+            // ignore
+          }
+        }
+      }
       setMvPhase('normal');
-      const endSec = mv?.timeline.introEndSec || 0;
-      mvPhaseTimeRef.current = endSec;
-      setMvPhaseTime(endSec);
+      setMvPhaseTime(targetMvT);
+      triggerMvTransition('skip-intro');
       audioEngine.seek(0);
       setCurrentTime(0);
-      audioEngine.setTheaterMixGains(1, 0, 0.02);
+      audioEngine.setTheaterMixGains(1, 0, 0.015);
       if (currentTrack) {
         if (loadedTrackIdRef.current !== currentTrack.id || !audioEngine.element.src) {
           await loadBlobIntoEngine(currentTrack, true);
@@ -2919,19 +3336,47 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     if (phase === 'mid-break' && activeMidBreakRef.current) {
       const brk = activeMidBreakRef.current;
       completedBreakIdsRef.current.add(brk.id);
+      const resumeAudioSec = brk.audioTriggerSec + 0.02;
+      const targetMvT = mv
+        ? Math.max(
+            brk.mvEndSec,
+            computeSyncedMvTime(
+              resumeAudioSec,
+              mv.timeline,
+              completedBreakIdsRef.current,
+              Boolean(mvPrefsRef.current.mvSkipMidBreak)
+            )
+          )
+        : brk.mvEndSec;
       mvPhaseRef.current = 'normal';
       activeMidBreakRef.current = null;
       normalEnteredAtPerfRef.current = performance.now();
+      mvPhaseTimeRef.current = targetMvT;
+      if (mv) {
+        const videoEl = getCachedMvVideoEl(mv.id);
+        dispatchMvPreJump(videoEl, 'skip-mid');
+        if (videoEl && Number.isFinite(targetMvT)) {
+          const maxDur =
+            Number.isFinite(videoEl.duration) && videoEl.duration > 0.5
+              ? Math.max(0, videoEl.duration - 0.12)
+              : targetMvT;
+          try {
+            videoEl.currentTime = Math.min(targetMvT, maxDur);
+          } catch {
+            // ignore
+          }
+        }
+      }
       setMvPhase('normal');
       setActiveMidBreak(null);
-      mvPhaseTimeRef.current = brk.mvEndSec;
-      setMvPhaseTime(brk.mvEndSec);
-      audioEngine.seek(brk.audioTriggerSec + 0.04);
-      setCurrentTime(brk.audioTriggerSec + 0.04);
-      audioEngine.setTheaterMixGains(1, 0, 0.02);
+      setMvPhaseTime(targetMvT);
+      triggerMvTransition('skip-mid');
+      audioEngine.seek(resumeAudioSec);
+      setCurrentTime(resumeAudioSec);
+      audioEngine.setTheaterMixGains(1, 0, 0.015);
       await audioEngine.play().catch(() => {});
       setIsPlaying(true);
-      showToast('已跳过中段，恢复音乐播放');
+      showToast('已跳过中段，恢复音乐对齐播放');
       return;
     }
 
@@ -2940,7 +3385,112 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       setMvPhase('normal');
       await playNext(true);
     }
-  }, [currentTrack, loadBlobIntoEngine, playNext, showToast]);
+  }, [currentTrack, dispatchMvPreJump, getCachedMvVideoEl, loadBlobIntoEngine, playNext, showToast, triggerMvTransition]);
+
+  // If user turns on skip-intro / skip-mid-break / skip-outro while inside that exact phase,
+  // jump directly to the aligned end timestamp with zero intermediate frames.
+  useEffect(() => {
+    const phase = mvPhaseRef.current;
+    const mv = activeMvRef.current;
+    const shouldSkipIntro = phase === 'intro' && personalization.mvSkipIntro;
+    const shouldSkipMid = phase === 'mid-break' && personalization.mvSkipMidBreak;
+    const shouldSkipOutro = phase === 'outro' && personalization.mvSkipOutro;
+    if (!shouldSkipIntro && !shouldSkipMid && !shouldSkipOutro) return;
+
+    if (isPlayingRef.current) {
+      void skipMvPhase();
+      return;
+    }
+
+    if (shouldSkipIntro) {
+      introDoneForPlayRef.current = true;
+      allowIntroTailCrossfadeRef.current = false;
+      mvPhaseRef.current = 'normal';
+      const targetMvT = mv
+        ? computeSyncedMvTime(
+            0,
+            mv.timeline,
+            completedBreakIdsRef.current,
+            Boolean(mvPrefsRef.current.mvSkipMidBreak)
+          )
+        : 0;
+      mvPhaseTimeRef.current = targetMvT;
+      if (mv) {
+        const videoEl = getCachedMvVideoEl(mv.id);
+        dispatchMvPreJump(videoEl, 'skip-intro');
+        if (videoEl && Number.isFinite(targetMvT)) {
+          const maxDur =
+            Number.isFinite(videoEl.duration) && videoEl.duration > 0.5
+              ? Math.max(0, videoEl.duration - 0.12)
+              : targetMvT;
+          try {
+            videoEl.currentTime = Math.min(targetMvT, maxDur);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      setMvPhase('normal');
+      setMvPhaseTime(targetMvT);
+      triggerMvTransition('skip-intro');
+      audioEngine.seek(0);
+      setCurrentTime(0);
+      audioEngine.setTheaterMixGains(1, 0, 0.015);
+    } else if (shouldSkipMid && activeMidBreakRef.current) {
+      const brk = activeMidBreakRef.current;
+      completedBreakIdsRef.current.add(brk.id);
+      const resumeAudioSec = brk.audioTriggerSec + 0.02;
+      const targetMvT = mv
+        ? Math.max(
+            brk.mvEndSec,
+            computeSyncedMvTime(
+              resumeAudioSec,
+              mv.timeline,
+              completedBreakIdsRef.current,
+              Boolean(mvPrefsRef.current.mvSkipMidBreak)
+            )
+          )
+        : brk.mvEndSec;
+      mvPhaseRef.current = 'normal';
+      activeMidBreakRef.current = null;
+      mvPhaseTimeRef.current = targetMvT;
+      if (mv) {
+        const videoEl = getCachedMvVideoEl(mv.id);
+        dispatchMvPreJump(videoEl, 'skip-mid');
+        if (videoEl && Number.isFinite(targetMvT)) {
+          const maxDur =
+            Number.isFinite(videoEl.duration) && videoEl.duration > 0.5
+              ? Math.max(0, videoEl.duration - 0.12)
+              : targetMvT;
+          try {
+            videoEl.currentTime = Math.min(targetMvT, maxDur);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      setMvPhase('normal');
+      setActiveMidBreak(null);
+      setMvPhaseTime(targetMvT);
+      triggerMvTransition('skip-mid');
+      audioEngine.seek(resumeAudioSec);
+      setCurrentTime(resumeAudioSec);
+      audioEngine.setTheaterMixGains(1, 0, 0.015);
+    } else if (shouldSkipOutro) {
+      mvPhaseRef.current = 'normal';
+      setMvPhase('normal');
+      void playNext(false);
+    }
+  }, [
+    personalization.mvSkipIntro,
+    personalization.mvSkipMidBreak,
+    personalization.mvSkipOutro,
+    dispatchMvPreJump,
+    getCachedMvVideoEl,
+    playNext,
+    skipMvPhase,
+    triggerMvTransition,
+  ]);
 
   const restartTrackWithMvIntro = useCallback(async () => {
     audioEngine.unlockInUserGesture();
@@ -2951,17 +3501,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   // Derived MV theater visual state & target timestamp
   const mvTheaterVisual = useMemo(() => {
     if (!activeMv || personalization.mvBackgroundEnabled === false) {
-      return {
-        uiOpacity: 1,
-        isTheaterClarity: true,
-        skipLabel: null,
-        skipSubLabel: null,
-        songAudioGain: 1,
-        mvAudioGain: 0,
-      };
+      return NEUTRAL_THEATER_VISUAL;
     }
     const audioDur = duration > 0 ? duration : currentTrack?.duration || 0;
-    return computeTheaterVisualState({
+    const computed = computeTheaterVisualState({
       phase: mvPhase,
       mvPhaseTime,
       timeline: getEffectiveMvTimeline(activeMv.timeline, {
@@ -2978,7 +3521,20 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       fadeOutSec: personalization.mvUiFadeOutSec ?? 1.0,
       outroStartMvSec: outroStartMvSecRef.current,
       allowIntroTailCrossfade: allowIntroTailCrossfadeRef.current,
+      skipAllMidBreaks: Boolean(personalization.mvSkipMidBreak),
+      skipOutro: Boolean(personalization.mvSkipOutro),
     });
+    if (
+      computed.uiOpacity === 1 &&
+      computed.isTheaterClarity &&
+      computed.skipLabel === null &&
+      computed.skipSubLabel === null &&
+      computed.songAudioGain === 1 &&
+      computed.mvAudioGain === 0
+    ) {
+      return NEUTRAL_THEATER_VISUAL;
+    }
+    return computed;
   }, [
     activeMv,
     personalization.mvBackgroundEnabled,
@@ -2996,7 +3552,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
   ]);
 
   // Keep AudioEngine mix gains in sync when paused or outside normal playback;
-  // during active normal playback, stepClock drives 60fps crossfade gains.
+  // during active normal playback, stepClock drives crossfade gains.
   useEffect(() => {
     if (isPlayingRef.current && mvPhaseRef.current === 'normal') {
       return;
@@ -3007,6 +3563,34 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       0.015
     );
   }, [mvTheaterVisual.songAudioGain, mvTheaterVisual.mvAudioGain]);
+
+  const getExpectedMvTargetTime = useCallback((): number => {
+    const mv = activeMvRef.current;
+    if (!mv) return 0;
+    if (mvPhaseRef.current !== 'normal') {
+      return mvPhaseTimeRef.current;
+    }
+    const prefs = mvPrefsRef.current;
+    const liveAudioT =
+      audioEngine.element.src && Number.isFinite(audioEngine.element.currentTime)
+        ? audioEngine.element.currentTime
+        : 0;
+    const willPlayIntro =
+      prefs.mvBackgroundEnabled &&
+      !prefs.mvSkipIntro &&
+      !introDoneForPlayRef.current &&
+      mv.timeline.introEnabled &&
+      (mv.timeline.introEndSec || 0) > 0.5;
+    if (willPlayIntro && liveAudioT < 0.25) {
+      return 0;
+    }
+    return computeSyncedMvTime(
+      liveAudioT,
+      mv.timeline,
+      completedBreakIdsRef.current,
+      Boolean(prefs.mvSkipMidBreak)
+    );
+  }, []);
 
   const mvTargetTime = useMemo(() => {
     if (!activeMv) return 0;
@@ -3026,7 +3610,8 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     return computeSyncedMvTime(
       currentTime,
       activeMv.timeline,
-      completedBreakIdsRef.current
+      completedBreakIdsRef.current,
+      Boolean(personalization.mvSkipMidBreak)
     );
   }, [
     activeMv,
@@ -3035,6 +3620,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
     currentTime,
     personalization.mvBackgroundEnabled,
     personalization.mvSkipIntro,
+    personalization.mvSkipMidBreak,
   ]);
 
   const mvVideoMuted = mvTheaterVisual.mvAudioGain <= 0.002;
@@ -3116,14 +3702,19 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       : computeSyncedMvTime(
           liveAudioTime,
           liveMv.timeline,
-          completedBreakIdsRef.current
+          completedBreakIdsRef.current,
+          Boolean(s.personalization.mvSkipMidBreak)
         );
     const liveVisual =
       liveMv && s.personalization.mvBackgroundEnabled !== false
         ? computeTheaterVisualState({
             phase: livePhase,
             mvPhaseTime: mvPhaseTimeRef.current,
-            timeline: liveMv.timeline,
+            timeline: getEffectiveMvTimeline(liveMv.timeline, {
+              mvSkipIntro: Boolean(s.personalization.mvSkipIntro),
+              mvSkipMidBreak: Boolean(s.personalization.mvSkipMidBreak),
+              mvSkipOutro: Boolean(s.personalization.mvSkipOutro),
+            }),
             activeMidBreak: activeMidBreakRef.current,
             audioTime: liveAudioTime,
             audioDuration: liveAudioDur,
@@ -3133,6 +3724,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
             fadeOutSec: s.personalization.mvUiFadeOutSec ?? 1.0,
             outroStartMvSec: outroStartMvSecRef.current,
             allowIntroTailCrossfade: allowIntroTailCrossfadeRef.current,
+            skipAllMidBreaks: Boolean(s.personalization.mvSkipMidBreak),
           })
         : s.mvTheaterVisual;
     const liveMvMuted = liveVisual.mvAudioGain <= 0.002;
@@ -3366,6 +3958,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       mvSkipLabel: mvTheaterVisual.skipLabel,
       mvSkipSubLabel: mvTheaterVisual.skipSubLabel,
       mvTargetTime,
+      mvTransitionSeq: mvTransitionState.seq,
+      mvTransitionKind: mvTransitionState.kind,
+      seekJumpSeq: seekJumpState.seq,
+      seekJumpDirection: seekJumpState.direction,
+      seekJumpDeltaSec: seekJumpState.deltaSec,
+      getExpectedMvTargetTime,
     }),
     [
       currentTime,
@@ -3378,6 +3976,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       mvTheaterVisual.skipLabel,
       mvTheaterVisual.skipSubLabel,
       mvTargetTime,
+      mvTransitionState.seq,
+      mvTransitionState.kind,
+      seekJumpState.seq,
+      seekJumpState.direction,
+      seekJumpState.deltaSec,
+      getExpectedMvTargetTime,
     ]
   );
 
@@ -3448,6 +4052,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       playPlaylist,
       updateAudioSettings,
       resetAudioSettings,
+      musicLabSettings,
+      updateMusicLabSettings,
+      resetMusicLabSettings,
       savedAudioPresets,
       activeAudioPresetId,
       saveNewAudioPreset,
@@ -3456,11 +4063,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       deleteAudioPreset,
       updatePersonalization,
       stemMetas,
+      stemVersionMetas,
       currentTrackStemMeta,
       separationEngineMode,
       setSeparationEngineMode,
       refreshStemMetas,
       importTrackAndStemsToPlayer,
+      activateStemVersion,
       pauseMainPlayer,
       removeTrackStems,
       reloadAllLibraryData,
@@ -3546,6 +4155,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       playPlaylist,
       updateAudioSettings,
       resetAudioSettings,
+      musicLabSettings,
+      updateMusicLabSettings,
+      resetMusicLabSettings,
       savedAudioPresets,
       activeAudioPresetId,
       saveNewAudioPreset,
@@ -3554,10 +4166,12 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({
       deleteAudioPreset,
       updatePersonalization,
       stemMetas,
+      stemVersionMetas,
       currentTrackStemMeta,
       separationEngineMode,
       refreshStemMetas,
       importTrackAndStemsToPlayer,
+      activateStemVersion,
       pauseMainPlayer,
       removeTrackStems,
       reloadAllLibraryData,

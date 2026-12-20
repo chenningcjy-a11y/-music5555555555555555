@@ -81,6 +81,9 @@ export const LyricsSearchModal: React.FC<LyricsSearchModalProps> = ({
   const [failedTranslationId, setFailedTranslationId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<OnlineLyricResult[]>([]);
+  const [sourceFilter, setSourceFilter] = useState<'all' | '网易云' | 'QQ音乐' | '酷我' | 'LRCLIB'>('all');
+  const [onlyBilingual, setOnlyBilingual] = useState(false);
+  const [onlySynced, setOnlySynced] = useState(false);
   const [previewResultId, setPreviewResultId] = useState<number | null>(null);
   const [isFullscreenModal, setIsFullscreenModal] = useState(false);
   const [mobileViewMode, setMobileViewMode] = useState<'list' | 'preview'>('list');
@@ -113,10 +116,43 @@ export const LyricsSearchModal: React.FC<LyricsSearchModalProps> = ({
     return Array.from(new Set(list.filter(Boolean)));
   }, [activeProvider]);
 
+  const matchSourceGroup = (item: OnlineLyricResult, group: typeof sourceFilter) => {
+    if (group === 'all') return true;
+    const src = item.source || '';
+    return src.includes(group);
+  };
+
+  const filteredResults = useMemo(() => {
+    return results.filter((item) => {
+      if (!matchSourceGroup(item, sourceFilter)) return false;
+      if (onlyBilingual && !item.hasNativeTranslation) return false;
+      if (onlySynced && !item.syncedLyrics) return false;
+      return true;
+    });
+  }, [results, sourceFilter, onlyBilingual, onlySynced]);
+
+  const sourceTabCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      all: results.length,
+      网易云: 0,
+      QQ音乐: 0,
+      酷我: 0,
+      LRCLIB: 0,
+    };
+    for (const r of results) {
+      const s = r.source || '';
+      if (s.includes('网易云')) counts['网易云']++;
+      if (s.includes('QQ音乐')) counts['QQ音乐']++;
+      if (s.includes('酷我')) counts['酷我']++;
+      if (s.includes('LRCLIB')) counts['LRCLIB']++;
+    }
+    return counts;
+  }, [results]);
+
   const selectedPreviewItem = useMemo(() => {
-    if (results.length === 0) return null;
-    return results.find((r) => r.id === previewResultId) || results[0] || null;
-  }, [results, previewResultId]);
+    if (filteredResults.length === 0) return null;
+    return filteredResults.find((r) => r.id === previewResultId) || filteredResults[0] || null;
+  }, [filteredResults, previewResultId]);
 
   const selectedPreviewRaw =
     selectedPreviewItem?.syncedLyrics || selectedPreviewItem?.plainLyrics || '';
@@ -135,6 +171,9 @@ export const LyricsSearchModal: React.FC<LyricsSearchModalProps> = ({
     try {
       const list = await searchOnlineLyrics(titleQuery, artistQuery);
       setResults(list);
+      setSourceFilter('all');
+      setOnlyBilingual(false);
+      setOnlySynced(false);
       setPreviewResultId(list[0]?.id ?? null);
       setMobileViewMode('list');
       if (list.length === 0) {
@@ -592,16 +631,69 @@ export const LyricsSearchModal: React.FC<LyricsSearchModalProps> = ({
               </p>
             )}
 
+            {results.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pb-1 border-b border-white/8">
+                {(['all', '网易云', 'QQ音乐', '酷我', 'LRCLIB'] as const).map((grp) => {
+                  const label = grp === 'all' ? '全部' : grp;
+                  const count = sourceTabCounts[grp] || 0;
+                  if (grp !== 'all' && count === 0) return null;
+                  const active = sourceFilter === grp;
+                  return (
+                    <button
+                      key={grp}
+                      type="button"
+                      onClick={() => setSourceFilter(grp)}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white/18 text-white'
+                          : 'bg-white/[0.04] text-white/60 hover:text-white hover:bg-white/[0.09]'
+                      }`}
+                    >
+                      {label} {count}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setOnlyBilingual((v) => !v)}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                    onlyBilingual
+                      ? 'bg-rose-500/25 border-rose-400/40 text-rose-100'
+                      : 'bg-white/[0.04] border-white/10 text-white/60 hover:text-white'
+                  }`}
+                >
+                  仅双语
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOnlySynced((v) => !v)}
+                  className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                    onlySynced
+                      ? 'bg-sky-500/25 border-sky-400/40 text-sky-100'
+                      : 'bg-white/[0.04] border-white/10 text-white/60 hover:text-white'
+                  }`}
+                >
+                  仅滚动同步
+                </button>
+              </div>
+            )}
+
             {results.length === 0 && !loading && !error && (
               <div className="py-16 text-center text-xs text-white/45 space-y-1.5">
                 <p>输入歌名或歌手并点击“搜索 LRC 歌词”</p>
                 <p className="text-[11px] text-white/35">
-                  支持智能聚合网易云原生双语歌词与 LRCLIB 纯净歌词，支持全屏完整对比预览
+                  智能聚合网易云、QQ音乐、酷我音乐与 LRCLIB，支持原生双语与全文对比预览
                 </p>
               </div>
             )}
 
-            {results.map((item) => {
+            {results.length > 0 && filteredResults.length === 0 && !loading && (
+              <div className="py-10 text-center text-xs text-white/50">
+                当前筛选下暂无匹配歌词，可取消筛选查看全部 {results.length} 条结果
+              </div>
+            )}
+
+            {filteredResults.map((item) => {
               const raw = item.syncedLyrics || item.plainLyrics;
               if (!raw) return null;
               const isSynced = Boolean(item.syncedLyrics);

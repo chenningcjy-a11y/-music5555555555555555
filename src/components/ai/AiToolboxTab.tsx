@@ -5,6 +5,7 @@ import {
   Check,
   Disc,
   ExternalLink,
+  History,
   Loader2,
   MessageSquareText,
   Music2,
@@ -13,10 +14,13 @@ import {
   Sliders,
   Sparkles,
   Square,
+  Trash2,
 } from 'lucide-react';
 import { useAi } from '../../context/AiContext';
+import { useConfirmDialog } from '../../context/ConfirmDialogContext';
 import { useMusic } from '../../context/MusicContext';
 import { useTaskCenter } from '../../context/TaskCenterContext';
+import { formatStemRefineChips } from '../../audio/musicLabMath';
 import {
   checkStemSeparationPreflight,
   MusicAnalysisType,
@@ -28,7 +32,12 @@ import {
 } from '../../services/ai';
 import { LyricsAiAction, LyricsAiResponse } from '../../services/ai/lyricsAiService';
 import { AudioAnalysisResult, DspPlanResponse } from '../../types/ai';
-import { StemSeparationQuality } from '../../types/music';
+import {
+  DEFAULT_MDX_MODEL_ID,
+  MDX_MODEL_OPTIONS,
+  normalizeBuiltInMdxModelId,
+} from '../../audio/mdxDsp';
+import { BuiltInMdxModelId, StemSeparationQuality } from '../../types/music';
 import { formatFileSize, formatTime } from '../../utils/constants';
 import { LyricsSearchModal } from '../lyrics/LyricsSearchModal';
 
@@ -40,14 +49,18 @@ export const AiToolboxTab: React.FC = () => {
     currentTrack,
     currentTrackStemMeta,
     stemMetas,
+    stemVersionMetas,
     audioSettings,
     updateAudioSettings,
+    activateStemVersion,
+    removeTrackStems,
     updateTrackLyrics,
     updateLyricsOffset,
     setActivePage,
     activePalette,
     showToast,
   } = useMusic();
+  const { confirmDanger } = useConfirmDialog();
 
   const {
     enqueueStemSeparationTask,
@@ -81,6 +94,13 @@ export const AiToolboxTab: React.FC = () => {
   const [pinnedTarget, setPinnedTarget] = useState(false);
   const [preflight, setPreflight] = useState<TrackSeparationPreflight | null>(null);
   const [stemQuality, setStemQuality] = useState<StemSeparationQuality>('balanced');
+  const [mdxModelId, setMdxModelId] = useState<BuiltInMdxModelId>(() => {
+    try {
+      return normalizeBuiltInMdxModelId(localStorage.getItem('lumina_mdx_model_id'));
+    } catch {
+      return DEFAULT_MDX_MODEL_ID;
+    }
+  });
 
   useEffect(() => {
     if (!pinnedTarget && currentTrack?.id) {
@@ -95,6 +115,9 @@ export const AiToolboxTab: React.FC = () => {
   const targetStemMeta = targetTrack
     ? stemMetas[targetTrack.id] || null
     : null;
+  const targetStemVersions = targetTrack
+    ? stemVersionMetas[targetTrack.id] || (targetStemMeta ? [targetStemMeta] : [])
+    : [];
   const activeStemTask = targetTrack
     ? getActiveStemTaskForTrack(targetTrack.id)
     : undefined;
@@ -539,24 +562,46 @@ export const AiToolboxTab: React.FC = () => {
                 {preflight?.serviceName || '未配置'}
               </span>
               {preflight?.ok && preflight.serviceKind !== 'remote-demucs-http' && (
-                <select
-                  value={stemQuality}
-                  onChange={(e) =>
-                    setStemQuality(e.target.value as StemSeparationQuality)
-                  }
-                  aria-label="选择分离精细度"
-                  className="mt-1.5 w-full bg-white/8 border border-white/12 rounded-lg px-2 py-1 text-[11px] text-white outline-none cursor-pointer"
-                >
-                  <option value="balanced" className="bg-[#180713] text-white">
-                    精细度：均衡标准
-                  </option>
-                  <option value="ultra-clean" className="bg-[#180713] text-white">
-                    精细度：高纯净降噪
-                  </option>
-                  <option value="preserve-harmony" className="bg-[#180713] text-white">
-                    精细度：保留和声混响
-                  </option>
-                </select>
+                <>
+                  <select
+                    value={mdxModelId}
+                    onChange={(e) => {
+                      const nextId = normalizeBuiltInMdxModelId(e.target.value);
+                      setMdxModelId(nextId);
+                      try {
+                        localStorage.setItem('lumina_mdx_model_id', nextId);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    aria-label="选择内置 AI 分离模型"
+                    className="mt-1.5 w-full bg-white/8 border border-white/12 rounded-lg px-2 py-1 text-[11px] text-white outline-none cursor-pointer"
+                  >
+                    {MDX_MODEL_OPTIONS.map((m) => (
+                      <option key={m.id} value={m.id} className="bg-[#180713] text-white">
+                        模型：{m.shortLabel}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={stemQuality}
+                    onChange={(e) =>
+                      setStemQuality(e.target.value as StemSeparationQuality)
+                    }
+                    aria-label="选择分离精细度"
+                    className="mt-1.5 w-full bg-white/8 border border-white/12 rounded-lg px-2 py-1 text-[11px] text-white outline-none cursor-pointer"
+                  >
+                    <option value="balanced" className="bg-[#180713] text-white">
+                      精细度：均衡标准
+                    </option>
+                    <option value="ultra-clean" className="bg-[#180713] text-white">
+                      精细度：高纯净降噪
+                    </option>
+                    <option value="preserve-harmony" className="bg-[#180713] text-white">
+                      精细度：保留和声混响
+                    </option>
+                  </select>
+                </>
               )}
             </div>
           </div>
@@ -586,6 +631,7 @@ export const AiToolboxTab: React.FC = () => {
                   if (!targetTrack) return;
                   await enqueueStemSeparationTask(targetTrack, {
                     qualityPreset: stemQuality,
+                    mdxModelId,
                   });
                 }}
                 className="min-h-[42px] px-5 py-2.5 rounded-xl text-xs font-semibold text-white flex items-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
@@ -594,7 +640,11 @@ export const AiToolboxTab: React.FC = () => {
                 }}
               >
                 <Play className="w-3.5 h-3.5" fill="currentColor" />
-                <span>{targetStemMeta ? '重新创建分离任务' : '加入独立后台分离队列'}</span>
+                <span>
+                  {targetStemMeta
+                    ? '用新模型/参数再次分离 (保留原有记录)'
+                    : '加入独立后台分离队列'}
+                </span>
               </button>
             ) : (
               <>
@@ -694,12 +744,130 @@ export const AiToolboxTab: React.FC = () => {
             </div>
           )}
 
-          {targetStemMeta && (
-            <div className="space-y-3 pt-2 border-t border-white/10">
-              {targetStemMeta.aiAdvisorSummary && (
-                <p className="text-xs text-fuchsia-200/85 bg-fuchsia-500/10 border border-fuchsia-400/20 rounded-xl px-3 py-2">
-                  AI 声学协同策略：{targetStemMeta.aiAdvisorSummary}
-                </p>
+          {targetTrack && (targetStemMeta || targetStemVersions.length > 0) && (
+            <div className="space-y-3 pt-3 border-t border-white/10">
+              {targetStemVersions.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-white/85 font-medium flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-fuchsia-300" />
+                      <span>
+                        已保存分离记录与模型参数（共 {targetStemVersions.length} 份 · 再次分离自动保留历史记录）
+                      </span>
+                    </span>
+                  </div>
+                  <div className="space-y-2 max-h-72 overflow-y-auto lumina-scroll pr-1">
+                    {targetStemVersions.map((ver, idx) => {
+                      const isActiveVer =
+                        ver.versionId && targetStemMeta?.versionId
+                          ? ver.versionId === targetStemMeta.versionId
+                          : ver.createdAt === targetStemMeta?.createdAt &&
+                            ver.modelId === targetStemMeta?.modelId;
+                      const chips = formatStemRefineChips(ver);
+                      const createdStr = ver.createdAt
+                        ? new Date(ver.createdAt).toLocaleString('zh-CN', {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: false,
+                          })
+                        : '—';
+
+                      return (
+                        <div
+                          key={ver.versionId || `${ver.trackId}-${ver.createdAt}-${idx}`}
+                          className={`rounded-xl p-3 border space-y-2 ${
+                            isActiveVer
+                              ? 'bg-fuchsia-500/[0.1] border-fuchsia-400/35'
+                              : 'bg-black/25 border-white/10'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className="font-semibold text-white">
+                                  {ver.modelName}
+                                </span>
+                                {isActiveVer && (
+                                  <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-300/40 text-[10px] text-fuchsia-100 font-medium">
+                                    当前启用
+                                  </span>
+                                )}
+                                <span className="text-[11px] font-mono-tabular text-white/50">
+                                  {createdStr}
+                                </span>
+                              </div>
+                              <p className="text-[11px] font-mono-tabular text-white/60">
+                                {ver.engineUsed === 'local-webgpu'
+                                  ? '本地 WebGPU'
+                                  : ver.engineUsed === 'local-wasm'
+                                  ? '本地 WASM'
+                                  : '服务端 ONNX'}
+                                {' · '}人声 {formatFileSize(ver.vocalSizeBytes)} + 伴奏{' '}
+                                {formatFileSize(ver.instrumentalSizeBytes)}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!isActiveVer && ver.versionId && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void activateStemVersion(targetTrack.id, ver.versionId!)
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg bg-fuchsia-500/25 hover:bg-fuchsia-500/40 border border-fuchsia-400/35 text-[11px] text-white flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>启用此版本</span>
+                                </button>
+                              )}
+                              {ver.versionId && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const ok = await confirmDanger({
+                                      title: '删除此条分离记录',
+                                      message: `确定仅删除「${targetTrack.title}」的「${ver.modelName}」(${createdStr}) 这条分离记录吗？`,
+                                      detail: '其余历史分离版本与原始歌曲将完整保留。',
+                                      confirmLabel: '确认删除该版本',
+                                      tone: 'danger',
+                                    });
+                                    if (!ok) return;
+                                    await removeTrackStems(targetTrack.id, ver.versionId);
+                                  }}
+                                  title="仅删除这一条历史记录"
+                                  className="px-2 py-1.5 rounded-lg bg-white/6 hover:bg-rose-500/25 border border-white/10 text-[11px] text-white/65 hover:text-rose-100 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {chips.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {chips.map((chip) => (
+                                <span
+                                  key={chip.label}
+                                  className="px-2 py-0.5 rounded-md bg-black/35 border border-white/10 text-[10px] font-mono-tabular text-white/75"
+                                >
+                                  {chip.label}：{chip.value}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {ver.aiAdvisorSummary && (
+                            <p className="text-[11px] text-fuchsia-200/80 leading-relaxed">
+                              AI 声学协同策略：{ver.aiAdvisorSummary}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">

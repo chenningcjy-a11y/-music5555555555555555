@@ -190,7 +190,7 @@ export const LiquidWaveCanvas: React.FC<LiquidWaveCanvasProps> = React.memo(({
         return;
       }
 
-      const minIntervalMs = mode === 'low' ? 44 : mode === 'high' ? 18 : 30;
+      const minIntervalMs = mode === 'low' ? 56 : mode === 'high' ? 22 : 38;
       if (lastDrawNow > 0 && now - lastDrawNow < minIntervalMs) {
         rafId = requestAnimationFrame(render);
         return;

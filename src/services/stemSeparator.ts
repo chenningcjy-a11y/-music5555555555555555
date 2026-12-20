@@ -20,7 +20,7 @@ import {
   saveTrackStems,
 } from './storage';
 
-const MODEL_DOWNLOAD_ENDPOINT = '/api/stems/model';
+const MODEL_DOWNLOAD_ENDPOINT = `/api/stems/model?modelId=${encodeURIComponent(MDX_MODEL_CONFIG.id)}`;
 
 let cachedSession: ort.InferenceSession | null = null;
 let cachedEngineType: 'local-webgpu' | 'local-wasm' | null = null;
@@ -45,8 +45,8 @@ async function downloadModelWithProgress(
     status: 'downloading-model',
     trackId,
     progress: 2,
-    stageLabel: '首次使用正在下载本地 AI 分离模型 (Kim_Vocal_2)',
-    detailLabel: '约 66.7 MB，下载后将缓存至本地设备',
+    stageLabel: `首次使用正在下载本地 AI 分离模型 (${MDX_MODEL_CONFIG.id})`,
+    detailLabel: '约 63.7 MB，下载后将缓存至本地设备',
     engineLabel: '本地浏览器引擎',
   });
 
@@ -78,7 +78,7 @@ async function downloadModelWithProgress(
         status: 'downloading-model',
         trackId,
         progress: Math.max(2, pct),
-        stageLabel: '正在下载本地 AI 分离模型 (Kim_Vocal_2)',
+        stageLabel: `正在下载本地 AI 分离模型 (${MDX_MODEL_CONFIG.id})`,
         detailLabel: `${(received / (1024 * 1024)).toFixed(1)} MB / ${(
           totalHeader /
           (1024 * 1024)
@@ -255,7 +255,7 @@ async function separateLocallyInBrowser(
       trackId,
       progress: Math.round(28 + (idx / totalChunks) * 64),
       stageLabel: `正在通过 AI 分离人声与伴奏 (${idx + 1}/${totalChunks})`,
-      detailLabel: `Kim_Vocal_2 · 分段 ${idx + 1} / ${totalChunks}（可随时停止）`,
+      detailLabel: `${MDX_MODEL_CONFIG.id} · 分段 ${idx + 1} / ${totalChunks}（可随时停止）`,
       engineLabel,
     });
 
@@ -276,10 +276,12 @@ async function separateLocallyInBrowser(
       MDX_MODEL_CONFIG.framesPerChunk,
     ]);
 
-    const outputMap = await session.run({ input: inputTensor });
+    const inputName = session.inputNames?.[0] || 'input';
+    const outputName = session.outputNames?.[0] || 'output';
+    const outputMap = await session.run({ [inputName]: inputTensor });
     throwIfAborted(signal);
 
-    const outTensor = outputMap.output.data as Float32Array;
+    const outTensor = (outputMap[outputName] || Object.values(outputMap)[0]).data as Float32Array;
     tensorToIstftChunk(
       outTensor,
       chunkOutL,
@@ -347,7 +349,7 @@ async function separateOnServerFallback(
     trackId,
     progress: 5,
     stageLabel: '正在上传音频至服务端 AI 分离接口',
-    detailLabel: `${(blob.size / (1024 * 1024)).toFixed(1)} MB · Kim_Vocal_2`,
+    detailLabel: `${(blob.size / (1024 * 1024)).toFixed(1)} MB · ${MDX_MODEL_CONFIG.id}`,
     engineLabel,
   });
 

@@ -1,24 +1,31 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { Readable } from 'node:stream';
-import { performance } from 'node:perf_hooks';
+import { ChildProcess, fork } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { getMdxModelDescriptor } from '../../src/audio/mdxDsp.ts';
+import type {
+  BuiltInMdxModelId,
+  StemSeparationRefineOptions,
+} from '../../src/types/music.ts';
 import {
-  accumulateChunk,
-  buildChunkPlan,
-  CHUNK_OVERLAP_SAMPLES,
-  createMdxScratchBuffers,
-  encodeStereoWav,
-  finalizeStems,
-  getPresetRefineDefaults,
-  MDX_MODEL_CONFIG,
-  stftChunkToTensor,
-  tensorToIstftChunk,
-} from '../../src/audio/mdxDsp.ts';
-import type { StemSeparationRefineOptions } from '../../src/types/music.ts';
+  JOBS_ROOT,
+  UPLOADS_ROOT,
+  ensureServerModelCached,
+  ensureSingleServerModelCached,
+  getServerModelStatus,
+} from './stemModelCache.ts';
+import type {
+  StemWorkerChildMessage,
+  StemWorkerStartPayload,
+} from './stemWorkerChild.ts';
+
+export {
+  ensureServerModelCached,
+  ensureSingleServerModelCached,
+  getServerModelStatus,
+};
 
 export type ServerStemJobStatus =
   | 'queued'
@@ -38,6 +45,8 @@ export interface ServerStemJobPublic {
   sourceTrackId?: string;
   sourceTrackTitle?: string;
   sourceTrackArtist?: string;
+  mdxModelId?: BuiltInMdxModelId;
+  mdxModelName?: string;
   status: ServerStemJobStatus;
   progress: number;
   stageLabel: string;
@@ -67,196 +76,34 @@ interface ServerStemJobInternal extends ServerStemJobPublic {
   ckptFileName: string;
 }
 
-const CACHE_ROOT = path.resolve(process.cwd(), '.cache');
-const MODEL_CACHE_DIR = path.join(CACHE_ROOT, 'models');
-const MODEL_FILE_PATH = path.join(MODEL_CACHE_DIR, MDX_MODEL_CONFIG.filename);
-const JOBS_ROOT = path.join(CACHE_ROOT, 'stem-jobs');
-const MODEL_SOURCE_URL =
-  'https://huggingface.co/aaatmy/uvr-mdx-net-onnx/resolve/main/Kim_Vocal_2.onnx';
-
-const CKPT_MAGIC = Buffer.from('LCKP');
 const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+const UPLOAD_TTL_MS = 2 * 60 * 60 * 1000;
 
-let modelDownloadPromise: Promise<string> | null = null;
-let cachedNodeOrtSession: import('onnxruntime-node').InferenceSession | null = null;
-let idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+interface StemUploadSessionMeta {
+  uploadId: string;
+  ext: string;
+  totalSize: number;
+  totalChunks: number;
+  taskId?: string;
+  sourceTrackId?: string;
+  sourceTrackTitle?: string;
+  sourceTrackArtist?: string;
+  refineOptions?: StemSeparationRefineOptions;
+  createdAt: number;
+}
 
 const jobsMap = new Map<string, ServerStemJobInternal>();
+const uploadSessionsMap = new Map<string, StemUploadSessionMeta>();
 const pendingQueue: string[] = [];
 let activeRunningJobId: string | null = null;
+let activeChildProc: ChildProcess | null = null;
 let initialized = false;
 
-async function fileMatchesSha256(filePath: string, expectedSha: string): Promise<boolean> {
-  try {
-    const stat = await fsp.stat(filePath);
-    if (!stat.isFile() || stat.size < 10_000_000) return false;
-    return await new Promise<boolean>((resolve) => {
-      const hash = crypto.createHash('sha256');
-      const stream = fs.createReadStream(filePath);
-      stream.on('data', (chunk) => hash.update(chunk));
-      stream.on('end', () => resolve(hash.digest('hex') === expectedSha));
-      stream.on('error', () => resolve(false));
-    });
-  } catch {
-    return false;
-  }
-}
+const __stemQueueFilename = fileURLToPath(import.meta.url);
+const __stemQueueDirname = path.dirname(__stemQueueFilename);
+const WORKER_SCRIPT_PATH = path.join(__stemQueueDirname, 'stemWorkerChild.ts');
 
-export async function getServerModelStatus() {
-  const cached = await fileMatchesSha256(MODEL_FILE_PATH, MDX_MODEL_CONFIG.sha256);
-  const stat = cached ? await fsp.stat(MODEL_FILE_PATH).catch(() => null) : null;
-  return {
-    modelId: MDX_MODEL_CONFIG.id,
-    modelName: MDX_MODEL_CONFIG.name,
-    cachedOnServer: cached,
-    sizeBytes: stat?.size || 66759214,
-    sha256: MDX_MODEL_CONFIG.sha256,
-  };
-}
-
-export async function ensureServerModelCached(): Promise<string> {
-  if (await fileMatchesSha256(MODEL_FILE_PATH, MDX_MODEL_CONFIG.sha256)) {
-    return MODEL_FILE_PATH;
-  }
-  if (modelDownloadPromise) return modelDownloadPromise;
-
-  modelDownloadPromise = (async () => {
-    await fsp.mkdir(MODEL_CACHE_DIR, { recursive: true });
-    const tmpPath = `${MODEL_FILE_PATH}.downloading`;
-
-    const res = await fetch(MODEL_SOURCE_URL, {
-      headers: { 'User-Agent': 'LUMINA-MUSIC/1.0' },
-      redirect: 'follow',
-    });
-    if (!res.ok || !res.body) {
-      throw new Error(`无法下载 AI 分离模型 (${res.status})`);
-    }
-
-    const hash = crypto.createHash('sha256');
-    const out = fs.createWriteStream(tmpPath);
-    const readable = Readable.fromWeb(
-      res.body as unknown as import('node:stream/web').ReadableStream
-    );
-
-    await new Promise<void>((resolve, reject) => {
-      readable.on('data', (chunk: Buffer) => {
-        hash.update(chunk);
-      });
-      readable.pipe(out);
-      out.on('finish', () => resolve());
-      out.on('error', reject);
-      readable.on('error', reject);
-    });
-
-    const digest = hash.digest('hex');
-    if (digest !== MDX_MODEL_CONFIG.sha256) {
-      await fsp.rm(tmpPath, { force: true });
-      throw new Error('下载的 AI 模型文件校验失败 (SHA-256 不匹配)');
-    }
-
-    await fsp.rename(tmpPath, MODEL_FILE_PATH);
-    return MODEL_FILE_PATH;
-  })().finally(() => {
-    modelDownloadPromise = null;
-  });
-
-  return modelDownloadPromise;
-}
-
-function scheduleIdleSessionRelease(): void {
-  if (idleReleaseTimer) {
-    clearTimeout(idleReleaseTimer);
-  }
-  idleReleaseTimer = setTimeout(() => {
-    const hasActiveJob =
-      activeRunningJobId !== null ||
-      pendingQueue.length > 0 ||
-      Array.from(jobsMap.values()).some((j) =>
-        ['queued', 'downloading-model', 'decoding', 'separating', 'encoding'].includes(
-          j.status
-        )
-      );
-    if (!hasActiveJob && cachedNodeOrtSession) {
-      const s = cachedNodeOrtSession;
-      cachedNodeOrtSession = null;
-      void s.release().catch(() => {});
-    }
-  }, 2 * 60 * 1000);
-}
-
-async function getServerOrtSession(): Promise<import('onnxruntime-node').InferenceSession> {
-  if (idleReleaseTimer) {
-    clearTimeout(idleReleaseTimer);
-    idleReleaseTimer = null;
-  }
-  if (cachedNodeOrtSession) return cachedNodeOrtSession;
-  const modelPath = await ensureServerModelCached();
-  const ortMod = await import('onnxruntime-node');
-  const ort = (ortMod as unknown as { default?: typeof ortMod }).default?.InferenceSession
-    ? (ortMod as unknown as { default: typeof ortMod }).default
-    : ortMod;
-  const cpuCount = Math.max(1, os.cpus()?.length || 2);
-  cachedNodeOrtSession = await ort.InferenceSession.create(modelPath, {
-    executionProviders: ['cpu'],
-    enableCpuMemArena: false,
-    intraOpNumThreads: Math.max(1, Math.min(4, cpuCount > 1 ? cpuCount - 1 : 1)),
-  });
-  return cachedNodeOrtSession;
-}
-
-async function decodeTo44kStereoFloat32(
-  inputPath: string
-): Promise<{ left: Float32Array; right: Float32Array }> {
-  return await new Promise((resolve, reject) => {
-    const ff = spawn('ffmpeg', [
-      '-v',
-      'error',
-      '-i',
-      inputPath,
-      '-f',
-      'f32le',
-      '-acodec',
-      'pcm_f32le',
-      '-ar',
-      String(MDX_MODEL_CONFIG.sampleRate),
-      '-ac',
-      '2',
-      'pipe:1',
-    ]);
-
-    const chunks: Buffer[] = [];
-    let errText = '';
-    ff.stdout.on('data', (d: Buffer) => chunks.push(d));
-    ff.stderr.on('data', (d: Buffer) => {
-      errText += d.toString();
-    });
-    ff.on('error', (err) => reject(err));
-    ff.on('close', (code) => {
-      if (code !== 0) {
-        reject(new Error(`音频解码失败: ${errText || `ffmpeg exit ${code}`}`));
-        return;
-      }
-      const full = Buffer.concat(chunks);
-      const totalSamples = Math.floor(full.byteLength / 8);
-      if (totalSamples <= 0) {
-        reject(new Error('音频解码为空，请确认文件未损坏'));
-        return;
-      }
-      const interleaved = new Float32Array(
-        full.buffer,
-        full.byteOffset,
-        totalSamples * 2
-      );
-      const left = new Float32Array(totalSamples);
-      const right = new Float32Array(totalSamples);
-      for (let i = 0; i < totalSamples; i++) {
-        left[i] = interleaved[i * 2];
-        right[i] = interleaved[i * 2 + 1];
-      }
-      resolve({ left, right });
-    });
-  });
-}
+// Helper utilities (model caching lives in stemModelCache.ts)
 
 function toPublicJob(job: ServerStemJobInternal): ServerStemJobPublic {
   return {
@@ -265,6 +112,8 @@ function toPublicJob(job: ServerStemJobInternal): ServerStemJobPublic {
     sourceTrackId: job.sourceTrackId,
     sourceTrackTitle: job.sourceTrackTitle,
     sourceTrackArtist: job.sourceTrackArtist,
+    mdxModelId: job.mdxModelId,
+    mdxModelName: job.mdxModelName,
     status: job.status,
     progress: job.progress,
     stageLabel: job.stageLabel,
@@ -297,81 +146,38 @@ async function persistJobManifest(job: ServerStemJobInternal): Promise<void> {
   }
 }
 
-async function saveCheckpoint(
-  ckptPath: string,
-  data: {
-    nextChunkIdx: number;
-    totalSamples: number;
-    elapsedMsSum: number;
-    completedChunks: number;
-    accL: Float32Array;
-    accR: Float32Array;
-    weightAcc: Float32Array;
-  }
-): Promise<void> {
-  const header = Buffer.alloc(24);
-  CKPT_MAGIC.copy(header, 0);
-  header.writeUInt32LE(data.nextChunkIdx, 4);
-  header.writeUInt32LE(data.totalSamples, 8);
-  header.writeDoubleLE(data.elapsedMsSum, 12);
-  header.writeUInt32LE(data.completedChunks, 20);
-
-  const accLBuf = Buffer.from(data.accL.buffer, data.accL.byteOffset, data.accL.byteLength);
-  const accRBuf = Buffer.from(data.accR.buffer, data.accR.byteOffset, data.accR.byteLength);
-  const wBuf = Buffer.from(
-    data.weightAcc.buffer,
-    data.weightAcc.byteOffset,
-    data.weightAcc.byteLength
-  );
-
-  const tmpPath = `${ckptPath}.tmp`;
-  await fsp.writeFile(tmpPath, Buffer.concat([header, accLBuf, accRBuf, wBuf]));
-  await fsp.rename(tmpPath, ckptPath);
-}
-
-async function loadCheckpoint(
-  ckptPath: string,
-  expectedSamples: number
-): Promise<{
-  nextChunkIdx: number;
-  elapsedMsSum: number;
-  completedChunks: number;
-  accL: Float32Array;
-  accR: Float32Array;
-  weightAcc: Float32Array;
-} | null> {
-  try {
-    const buf = await fsp.readFile(ckptPath);
-    if (buf.byteLength < 24) return null;
-    if (!buf.subarray(0, 4).equals(CKPT_MAGIC)) return null;
-    const nextChunkIdx = buf.readUInt32LE(4);
-    const totalSamples = buf.readUInt32LE(8);
-    if (totalSamples !== expectedSamples) return null;
-    const elapsedMsSum = buf.readDoubleLE(12);
-    const completedChunks = buf.readUInt32LE(20);
-
-    const vecBytes = totalSamples * 4;
-    if (buf.byteLength < 24 + vecBytes * 3) return null;
-
-    const accL = new Float32Array(totalSamples);
-    const accR = new Float32Array(totalSamples);
-    const weightAcc = new Float32Array(totalSamples);
-    Buffer.from(accL.buffer).set(buf.subarray(24, 24 + vecBytes));
-    Buffer.from(accR.buffer).set(buf.subarray(24 + vecBytes, 24 + vecBytes * 2));
-    Buffer.from(weightAcc.buffer).set(buf.subarray(24 + vecBytes * 2, 24 + vecBytes * 3));
-
-    return { nextChunkIdx, elapsedMsSum, completedChunks, accL, accR, weightAcc };
-  } catch {
-    return null;
-  }
-}
+// Manifest persistence only (checkpoints are managed in stemWorkerChild.ts)
 
 export async function initStemJobQueue(): Promise<void> {
   if (initialized) return;
   initialized = true;
-  await fsp.mkdir(JOBS_ROOT, { recursive: true });
-  const entries = await fsp.readdir(JOBS_ROOT, { withFileTypes: true }).catch(() => []);
+  await Promise.all([
+    fsp.mkdir(JOBS_ROOT, { recursive: true }),
+    fsp.mkdir(UPLOADS_ROOT, { recursive: true }),
+  ]);
   const now = Date.now();
+
+  const uploadEntries = await fsp.readdir(UPLOADS_ROOT, { withFileTypes: true }).catch(() => []);
+  for (const entry of uploadEntries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(UPLOADS_ROOT, entry.name);
+    const metaPath = path.join(dir, 'meta.json');
+    try {
+      const stat = await fsp.stat(dir);
+      const raw = await fsp.readFile(metaPath, 'utf8').catch(() => '');
+      const parsed = raw ? (JSON.parse(raw) as StemUploadSessionMeta) : null;
+      const createdAt = parsed?.createdAt || stat.mtimeMs || now;
+      if (now - createdAt > UPLOAD_TTL_MS || !parsed?.uploadId) {
+        await fsp.rm(dir, { recursive: true, force: true });
+      } else {
+        uploadSessionsMap.set(parsed.uploadId, parsed);
+      }
+    } catch {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  const entries = await fsp.readdir(JOBS_ROOT, { withFileTypes: true }).catch(() => []);
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -432,295 +238,201 @@ export async function initStemJobQueue(): Promise<void> {
   }
 }
 
+function buildCleanWorkerExecArgv(): string[] {
+  const args = process.execArgv.slice();
+  const clean: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-e' || a === '--eval') {
+      i++;
+      continue;
+    }
+    clean.push(a);
+  }
+  return clean;
+}
+
 async function runJobExecution(job: ServerStemJobInternal): Promise<void> {
   const inputPath = path.join(job.jobDir, job.inputFileName);
   const ckptPath = path.join(job.jobDir, job.ckptFileName);
 
-  try {
-    if (job.cancelled) {
-      job.status = 'cancelled';
-      job.finishedAt = Date.now();
-      await persistJobManifest(job);
-      return;
-    }
-    if (job.paused) {
-      job.status = 'paused';
-      await persistJobManifest(job);
-      return;
-    }
-
-    job.startedAt = job.startedAt || Date.now();
-    job.status = 'downloading-model';
-    job.progress = Math.max(job.progress, 3);
-    job.stageLabel = '正在准备服务端 AI 模型 (Kim_Vocal_2)';
-    job.detailLabel = '加载 UVR MDX-Net 神经网络权重';
-    await persistJobManifest(job);
-
-    const session = await getServerOrtSession();
-    if (job.cancelled) {
-      job.status = 'cancelled';
-      job.finishedAt = Date.now();
-      await persistJobManifest(job);
-      return;
-    }
-    if (job.paused) {
-      job.status = 'paused';
-      job.stageLabel = '任务已暂停';
-      await persistJobManifest(job);
-      return;
-    }
-
-    if (!fs.existsSync(inputPath)) {
-      throw new Error('服务端原始音频缓存文件不存在，请重新提交任务');
-    }
-
-    job.status = 'decoding';
-    job.progress = Math.max(job.progress, 8);
-    job.stageLabel = '正在解码音频为 44.1kHz 立体声';
-    job.detailLabel = job.sourceTrackTitle || job.inputFileName;
-    await persistJobManifest(job);
-
-    const { left: mixL, right: mixR } = await decodeTo44kStereoFloat32(inputPath);
-    if (job.cancelled) {
-      job.status = 'cancelled';
-      job.finishedAt = Date.now();
-      await persistJobManifest(job);
-      return;
-    }
-
-    const presetDefaults = getPresetRefineDefaults(
-      job.refineOptions?.qualityPreset || 'balanced'
-    );
-    const effectiveOverlap =
-      job.refineOptions?.overlapSamples ??
-      presetDefaults.overlapSamples ??
-      CHUNK_OVERLAP_SAMPLES;
-
-    const totalSamples = mixL.length;
-    const plan = buildChunkPlan(totalSamples, effectiveOverlap);
-    const totalChunks = plan.length;
-    job.totalChunks = totalChunks;
-
-    let accL: Float32Array<ArrayBufferLike> = new Float32Array(totalSamples);
-    let accR: Float32Array<ArrayBufferLike> = new Float32Array(totalSamples);
-    let weightAcc: Float32Array<ArrayBufferLike> = new Float32Array(totalSamples);
-    let startIdx = 0;
-    let elapsedMsSum = 0;
-    let completedChunks = 0;
-
-    const existingCkpt = await loadCheckpoint(ckptPath, totalSamples);
-    if (existingCkpt && existingCkpt.nextChunkIdx <= totalChunks) {
-      startIdx = existingCkpt.nextChunkIdx;
-      elapsedMsSum = existingCkpt.elapsedMsSum;
-      completedChunks = existingCkpt.completedChunks;
-      accL = existingCkpt.accL;
-      accR = existingCkpt.accR;
-      weightAcc = existingCkpt.weightAcc;
-    }
-
-    const chunkLen = MDX_MODEL_CONFIG.chunkSamples;
-    const chunkInL = new Float32Array(chunkLen);
-    const chunkInR = new Float32Array(chunkLen);
-    const chunkOutL = new Float32Array(chunkLen);
-    const chunkOutR = new Float32Array(chunkLen);
-    const tensorData = new Float32Array(
-      1 * 4 * MDX_MODEL_CONFIG.dimF * MDX_MODEL_CONFIG.framesPerChunk
-    );
-    const dspScratch = createMdxScratchBuffers();
-
-    const ortMod = await import('onnxruntime-node');
-    const ort = (ortMod as unknown as { default?: typeof ortMod }).default?.Tensor
-      ? (ortMod as unknown as { default: typeof ortMod }).default
-      : ortMod;
-
-    job.status = 'separating';
-
-    for (let idx = startIdx; idx < totalChunks; idx++) {
-      if (job.cancelled) {
-        job.status = 'cancelled';
-        job.stageLabel = '任务已取消';
-        job.estimatedRemainingSec = null;
-        job.finishedAt = Date.now();
-        await persistJobManifest(job);
-        return;
-      }
-
-      if (job.paused) {
-        await saveCheckpoint(ckptPath, {
-          nextChunkIdx: idx,
-          totalSamples,
-          elapsedMsSum,
-          completedChunks,
-          accL,
-          accR,
-          weightAcc,
-        });
-        job.status = 'paused';
-        job.currentChunk = idx;
-        job.stepLabel = `${idx}/${totalChunks}`;
-        job.stageLabel = `已暂停分离 (${idx}/${totalChunks})`;
-        job.detailLabel = '已保存分段进度，点击「继续」可从断点恢复';
-        job.estimatedRemainingSec = null;
-        await persistJobManifest(job);
-        return;
-      }
-
-      const item = plan[idx];
-      job.currentChunk = idx + 1;
-      job.stepLabel = `${idx + 1}/${totalChunks}`;
-      job.stageLabel = `正在分离人声与伴奏 (${idx + 1}/${totalChunks})`;
-      job.detailLabel = job.refineOptions?.aiProviderName
-        ? `${job.refineOptions.aiProviderName} 协同 + MDX-Net · 分段 ${idx + 1}/${totalChunks}`
-        : `UVR MDX-Net · Kim_Vocal_2 · 分段 ${idx + 1}/${totalChunks}`;
-      if (idx === startIdx) {
-        job.progress = Math.max(
-          job.progress,
-          Math.round(10 + ((idx + 0.15) / totalChunks) * 82)
-        );
-        await persistJobManifest(job);
-      }
-
-      const chunkT0 = performance.now();
-      chunkInL.fill(0);
-      chunkInR.fill(0);
-      chunkInL.set(mixL.subarray(item.start, item.end), 0);
-      chunkInR.set(mixR.subarray(item.start, item.end), 0);
-
-      stftChunkToTensor(chunkInL, chunkInR, tensorData, dspScratch);
-      const inputTensor = new ort.Tensor('float32', tensorData, [
-        1,
-        4,
-        MDX_MODEL_CONFIG.dimF,
-        MDX_MODEL_CONFIG.framesPerChunk,
-      ]);
-      const outputs = await session.run({ input: inputTensor });
-
-      if (job.cancelled) {
-        job.status = 'cancelled';
-        job.stageLabel = '任务已取消';
-        job.estimatedRemainingSec = null;
-        job.finishedAt = Date.now();
-        await persistJobManifest(job);
-        return;
-      }
-
-      const outTensor = outputs.output.data as Float32Array;
-      tensorToIstftChunk(
-        outTensor,
-        chunkOutL,
-        chunkOutR,
-        MDX_MODEL_CONFIG.compensate,
-        dspScratch
-      );
-      accumulateChunk(
-        item,
-        totalChunks,
-        chunkOutL,
-        chunkOutR,
-        accL,
-        accR,
-        weightAcc,
-        effectiveOverlap
-      );
-
-      const chunkElapsedMs = Math.max(1, performance.now() - chunkT0);
-      elapsedMsSum += chunkElapsedMs;
-      completedChunks++;
-
-      const remainingChunks = Math.max(0, totalChunks - (idx + 1));
-      const avgChunkMs = elapsedMsSum / completedChunks;
-      job.estimatedRemainingSec =
-        remainingChunks > 0 ? Math.max(1, Math.round((remainingChunks * avgChunkMs) / 1000)) : 1;
-      job.progress = Math.max(
-        job.progress,
-        Math.round(10 + ((idx + 1) / totalChunks) * 82)
-      );
-
-      if (job.paused) {
-        await saveCheckpoint(ckptPath, {
-          nextChunkIdx: idx + 1,
-          totalSamples,
-          elapsedMsSum,
-          completedChunks,
-          accL,
-          accR,
-          weightAcc,
-        });
-        job.status = 'paused';
-        job.currentChunk = idx + 1;
-        job.stepLabel = `${idx + 1}/${totalChunks}`;
-        job.stageLabel = `已暂停分离 (${idx + 1}/${totalChunks})`;
-        job.detailLabel = '已保存分段进度，点击「继续」可从断点恢复';
-        job.estimatedRemainingSec = null;
-        await persistJobManifest(job);
-        return;
-      }
-
-      if ((idx + 1) % 3 === 0 || idx + 1 === totalChunks) {
-        await persistJobManifest(job);
-      }
-
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-
-    job.status = 'encoding';
-    job.progress = 94;
-    job.stageLabel = job.refineOptions?.aiProviderName
-      ? `正在执行 ${job.refineOptions.aiProviderName} 声学残余降噪与 WAV 封装`
-      : '正在执行零相位去串音优化与音轨封装 (WAV)';
-    job.detailLabel = '44.1kHz / 16-bit 立体声双轨输出';
-    job.estimatedRemainingSec = 1;
-    await persistJobManifest(job);
-
-    const { vocalL, vocalR, instL, instR } = finalizeStems(
-      mixL,
-      mixR,
-      accL,
-      accR,
-      weightAcc,
-      job.refineOptions
-    );
-
-    const vocalWav = encodeStereoWav(vocalL, vocalR, MDX_MODEL_CONFIG.sampleRate);
-    const instWav = encodeStereoWav(instL, instR, MDX_MODEL_CONFIG.sampleRate);
-
-    const vocalPath = path.join(job.jobDir, job.vocalFileName);
-    const instPath = path.join(job.jobDir, job.instrumentalFileName);
-    await Promise.all([fsp.writeFile(vocalPath, vocalWav), fsp.writeFile(instPath, instWav)]);
-
-    job.vocalReady = true;
-    job.instrumentalReady = true;
-    job.vocalSizeBytes = vocalWav.byteLength;
-    job.instrumentalSizeBytes = instWav.byteLength;
-    job.progress = 100;
-    job.status = 'completed';
-    job.stageLabel = job.refineOptions?.aiProviderName
-      ? `${job.refineOptions.aiProviderName} 协同音源分离完成`
-      : '服务端 AI 音源分离完成';
-    job.detailLabel =
-      job.refineOptions?.aiAdvisorSummary || '已生成独立 Vocal 与 Instrumental 音轨';
-    job.estimatedRemainingSec = 0;
+  if (job.cancelled) {
+    job.status = 'cancelled';
     job.finishedAt = Date.now();
     await persistJobManifest(job);
-
-    // Clean temporary input & checkpoint once WAV stems are safely written
-    await Promise.all([
-      fsp.rm(inputPath, { force: true }).catch(() => {}),
-      fsp.rm(ckptPath, { force: true }).catch(() => {}),
-    ]);
-  } catch (err) {
-    if (job.cancelled) {
-      job.status = 'cancelled';
-      job.stageLabel = '任务已取消';
-    } else {
-      job.status = 'error';
-      job.error = err instanceof Error ? err.message : '服务端 AI 分离失败';
-      job.stageLabel = '服务端 AI 分离失败';
-    }
-    job.estimatedRemainingSec = null;
-    job.finishedAt = Date.now();
-    await persistJobManifest(job);
+    return;
   }
+  if (job.paused) {
+    job.status = 'paused';
+    await persistJobManifest(job);
+    return;
+  }
+
+  job.startedAt = job.startedAt || Date.now();
+  job.status = 'downloading-model';
+  job.progress = Math.max(job.progress, 2);
+  job.stageLabel = '正在启动独立隔离 AI 推理进程';
+  await persistJobManifest(job);
+
+  const payload: StemWorkerStartPayload = {
+    type: 'start',
+    jobId: job.id,
+    jobDir: job.jobDir,
+    inputFileName: job.inputFileName,
+    vocalFileName: job.vocalFileName,
+    instrumentalFileName: job.instrumentalFileName,
+    ckptFileName: job.ckptFileName,
+    sourceTrackTitle: job.sourceTrackTitle,
+    mdxModelId: job.mdxModelId,
+    refineOptions: job.refineOptions,
+  };
+
+  let terminalReceived = false;
+  let lastPersistAt = 0;
+  let stderrTail = '';
+
+  const handleWorkerMessage = (msg: StemWorkerChildMessage) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'progress') {
+      job.status = msg.status;
+      job.progress = Math.max(job.progress, msg.progress);
+      job.stageLabel = msg.stageLabel;
+      if (msg.detailLabel !== undefined) job.detailLabel = msg.detailLabel;
+      if (msg.stepLabel !== undefined) job.stepLabel = msg.stepLabel;
+      if (msg.currentChunk !== undefined) job.currentChunk = msg.currentChunk;
+      if (msg.totalChunks !== undefined) job.totalChunks = msg.totalChunks;
+      if (msg.estimatedRemainingSec !== undefined) {
+        job.estimatedRemainingSec = msg.estimatedRemainingSec;
+      }
+      if (msg.mdxModelId) job.mdxModelId = msg.mdxModelId;
+      if (msg.mdxModelName) job.mdxModelName = msg.mdxModelName;
+
+      const now = Date.now();
+      if (now - lastPersistAt > 2500) {
+        lastPersistAt = now;
+        void persistJobManifest(job);
+      }
+      return;
+    }
+
+    if (msg.type === 'paused') {
+      terminalReceived = true;
+      job.status = 'paused';
+      job.paused = true;
+      job.progress = Math.max(job.progress, msg.progress);
+      job.stageLabel = msg.stageLabel;
+      if (msg.detailLabel !== undefined) job.detailLabel = msg.detailLabel;
+      if (msg.stepLabel !== undefined) job.stepLabel = msg.stepLabel;
+      if (msg.currentChunk !== undefined) job.currentChunk = msg.currentChunk;
+      if (msg.totalChunks !== undefined) job.totalChunks = msg.totalChunks;
+      job.estimatedRemainingSec = null;
+      void persistJobManifest(job);
+      return;
+    }
+
+    if (msg.type === 'cancelled') {
+      terminalReceived = true;
+      job.status = 'cancelled';
+      job.cancelled = true;
+      job.stageLabel = msg.stageLabel;
+      job.estimatedRemainingSec = null;
+      job.finishedAt = Date.now();
+      void persistJobManifest(job);
+      return;
+    }
+
+    if (msg.type === 'completed') {
+      terminalReceived = true;
+      if (msg.vocalFileName) job.vocalFileName = msg.vocalFileName;
+      if (msg.instrumentalFileName) job.instrumentalFileName = msg.instrumentalFileName;
+      job.vocalReady = true;
+      job.instrumentalReady = true;
+      job.vocalSizeBytes = msg.vocalSizeBytes;
+      job.instrumentalSizeBytes = msg.instrumentalSizeBytes;
+      job.progress = 100;
+      job.status = 'completed';
+      job.stageLabel = msg.stageLabel;
+      if (msg.detailLabel !== undefined) job.detailLabel = msg.detailLabel;
+      job.estimatedRemainingSec = 0;
+      job.finishedAt = Date.now();
+      void persistJobManifest(job);
+      return;
+    }
+
+    if (msg.type === 'error') {
+      terminalReceived = true;
+      job.status = 'error';
+      job.error = msg.error;
+      job.stageLabel = '服务端 AI 分离失败';
+      job.estimatedRemainingSec = null;
+      job.finishedAt = Date.now();
+      void persistJobManifest(job);
+    }
+  };
+
+  await new Promise<void>((resolve) => {
+    const child = fork(WORKER_SCRIPT_PATH, [], {
+      cwd: process.cwd(),
+      execArgv: buildCleanWorkerExecArgv(),
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    });
+    activeChildProc = child;
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-1000);
+    });
+
+    child.on('message', (msg: StemWorkerChildMessage) => {
+      handleWorkerMessage(msg);
+    });
+
+    child.on('error', (err) => {
+      if (!terminalReceived) {
+        terminalReceived = true;
+        job.status = 'error';
+        job.error = err.message || '服务端 AI 工作进程启动失败';
+        job.stageLabel = '服务端 AI 分离失败';
+        job.estimatedRemainingSec = null;
+        job.finishedAt = Date.now();
+        void persistJobManifest(job);
+      }
+      if (activeChildProc === child) activeChildProc = null;
+      resolve();
+    });
+
+    child.on('exit', async (code, signal) => {
+      if (activeChildProc === child) activeChildProc = null;
+      if (!terminalReceived) {
+        if (job.cancelled) {
+          job.status = 'cancelled';
+          job.stageLabel = '任务已取消';
+          job.finishedAt = Date.now();
+        } else if (job.paused || (fs.existsSync(inputPath) && fs.existsSync(ckptPath))) {
+          job.status = 'interrupted';
+          job.stageLabel = '服务端隔离推理进程中断（已保留断点，可继续重试）';
+          job.error = `推理子进程提前退出 (${signal || `code ${code}`})，原始音频与进度断点已保留。`;
+        } else {
+          job.status = 'error';
+          job.stageLabel = '服务端 AI 分离进程异常终止';
+          job.error = stderrTail.trim()
+            ? `推理进程异常退出 (${signal || `code ${code}`}): ${stderrTail.trim().slice(-240)}`
+            : `推理进程异常退出 (${signal || `code ${code}`})`;
+          job.finishedAt = Date.now();
+        }
+        job.estimatedRemainingSec = null;
+        await persistJobManifest(job);
+      }
+      resolve();
+    });
+
+    child.send(payload);
+    if (job.paused) {
+      child.send({ type: 'pause' });
+    }
+    if (job.cancelled) {
+      child.send({ type: 'cancel' });
+    }
+  });
 }
 
 function pumpQueue(): void {
@@ -738,13 +450,65 @@ function pumpQueue(): void {
       if (activeRunningJobId === nextId) {
         activeRunningJobId = null;
       }
-      scheduleIdleSessionRelease();
       pumpQueue();
     });
     return;
   }
+}
 
-  scheduleIdleSessionRelease();
+async function createAndEnqueueStemJob(params: {
+  jobId: string;
+  jobDir: string;
+  inputFileName: string;
+  ext: string;
+  taskId?: string;
+  sourceTrackId?: string;
+  sourceTrackTitle?: string;
+  sourceTrackArtist?: string;
+  refineOptions?: StemSeparationRefineOptions;
+}): Promise<ServerStemJobPublic> {
+  const descriptor = getMdxModelDescriptor(params.refineOptions?.mdxModelId);
+
+  const job: ServerStemJobInternal = {
+    id: params.jobId,
+    taskId: params.taskId,
+    sourceTrackId: params.sourceTrackId,
+    sourceTrackTitle: params.sourceTrackTitle,
+    sourceTrackArtist: params.sourceTrackArtist,
+    mdxModelId: descriptor.id,
+    mdxModelName: descriptor.name,
+    status: 'queued',
+    progress: 0,
+    stageLabel: activeRunningJobId
+      ? '等待后台队列调度（已有分离任务正在执行）'
+      : '正在初始化服务端 AI 分离任务',
+    detailLabel: params.sourceTrackTitle
+      ? `曲目：${params.sourceTrackTitle} · ${descriptor.shortLabel}`
+      : descriptor.name,
+    estimatedRemainingSec: null,
+    paused: false,
+    cancelled: false,
+    createdAt: Date.now(),
+    vocalReady: false,
+    instrumentalReady: false,
+    refineOptions: {
+      ...params.refineOptions,
+      mdxModelId: descriptor.id,
+    },
+    jobDir: params.jobDir,
+    inputFileName: params.inputFileName,
+    vocalFileName: 'vocal.wav',
+    instrumentalFileName: 'instrumental.wav',
+    ckptFileName: 'ckpt.bin',
+  };
+
+  jobsMap.set(params.jobId, job);
+  await persistJobManifest(job);
+
+  pendingQueue.push(params.jobId);
+  pumpQueue();
+
+  return toPublicJob(job);
 }
 
 export async function enqueueServerStemJob(params: {
@@ -766,41 +530,256 @@ export async function enqueueServerStemJob(params: {
   const inputFileName = `input.${safeExt}`;
   await fsp.writeFile(path.join(jobDir, inputFileName), params.audioBuffer);
 
-  const job: ServerStemJobInternal = {
-    id: jobId,
+  return createAndEnqueueStemJob({
+    jobId,
+    jobDir,
+    inputFileName,
+    ext: safeExt,
     taskId: params.taskId,
     sourceTrackId: params.sourceTrackId,
     sourceTrackTitle: params.sourceTrackTitle,
     sourceTrackArtist: params.sourceTrackArtist,
-    status: 'queued',
-    progress: 0,
-    stageLabel: activeRunningJobId
-      ? '等待后台队列调度（已有分离任务正在执行）'
-      : '正在初始化服务端 AI 分离任务',
-    detailLabel: params.sourceTrackTitle
-      ? `曲目：${params.sourceTrackTitle}`
-      : 'UVR MDX-Net 任务队列',
-    estimatedRemainingSec: null,
-    paused: false,
-    cancelled: false,
-    createdAt: Date.now(),
-    vocalReady: false,
-    instrumentalReady: false,
     refineOptions: params.refineOptions,
+  });
+}
+
+export async function enqueueServerStemJobFromFile(params: {
+  inputFilePath: string;
+  ext: string;
+  taskId?: string;
+  sourceTrackId?: string;
+  sourceTrackTitle?: string;
+  sourceTrackArtist?: string;
+  refineOptions?: StemSeparationRefineOptions;
+}): Promise<ServerStemJobPublic> {
+  await initStemJobQueue();
+
+  const jobId = crypto.randomUUID();
+  const jobDir = path.join(JOBS_ROOT, jobId);
+  await fsp.mkdir(jobDir, { recursive: true });
+
+  const safeExt = (params.ext || 'bin').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'bin';
+  const inputFileName = `input.${safeExt}`;
+  const targetPath = path.join(jobDir, inputFileName);
+  try {
+    await fsp.rename(params.inputFilePath, targetPath);
+  } catch {
+    await fsp.copyFile(params.inputFilePath, targetPath);
+    await fsp.rm(params.inputFilePath, { force: true }).catch(() => {});
+  }
+
+  return createAndEnqueueStemJob({
+    jobId,
     jobDir,
     inputFileName,
-    vocalFileName: 'vocal.wav',
-    instrumentalFileName: 'instrumental.wav',
-    ckptFileName: 'ckpt.bin',
+    ext: safeExt,
+    taskId: params.taskId,
+    sourceTrackId: params.sourceTrackId,
+    sourceTrackTitle: params.sourceTrackTitle,
+    sourceTrackArtist: params.sourceTrackArtist,
+    refineOptions: params.refineOptions,
+  });
+}
+
+async function getUploadSessionMeta(uploadId: string): Promise<StemUploadSessionMeta | null> {
+  const cached = uploadSessionsMap.get(uploadId);
+  if (cached) return cached;
+  const safeId = uploadId.replace(/[^a-zA-Z0-9-]/g, '');
+  if (!safeId || safeId !== uploadId) return null;
+  const metaPath = path.join(UPLOADS_ROOT, safeId, 'meta.json');
+  try {
+    const raw = await fsp.readFile(metaPath, 'utf8');
+    const parsed = JSON.parse(raw) as StemUploadSessionMeta;
+    if (parsed?.uploadId === uploadId) {
+      uploadSessionsMap.set(uploadId, parsed);
+      return parsed;
+    }
+  } catch {
+    // Missing or invalid session
+  }
+  return null;
+}
+
+export async function createStemUploadSession(params: {
+  ext: string;
+  totalSize: number;
+  totalChunks: number;
+  taskId?: string;
+  sourceTrackId?: string;
+  sourceTrackTitle?: string;
+  sourceTrackArtist?: string;
+  refineOptions?: StemSeparationRefineOptions;
+}): Promise<{ uploadId: string }> {
+  await initStemJobQueue();
+
+  const totalSize = Math.floor(Number(params.totalSize));
+  const totalChunks = Math.floor(Number(params.totalChunks));
+  if (!Number.isFinite(totalSize) || totalSize <= 0 || totalSize > 150 * 1024 * 1024) {
+    throw new Error('音频文件大小超出服务端允许范围 (0 ~ 150 MB)');
+  }
+  if (!Number.isFinite(totalChunks) || totalChunks < 1 || totalChunks > 256) {
+    throw new Error('分片数量参数无效');
+  }
+
+  const uploadId = crypto.randomUUID();
+  const safeExt = (params.ext || 'bin').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'bin';
+  const sessionDir = path.join(UPLOADS_ROOT, uploadId);
+  await fsp.mkdir(path.join(sessionDir, 'chunks'), { recursive: true });
+
+  const meta: StemUploadSessionMeta = {
+    uploadId,
+    ext: safeExt,
+    totalSize,
+    totalChunks,
+    taskId: params.taskId,
+    sourceTrackId: params.sourceTrackId,
+    sourceTrackTitle: params.sourceTrackTitle,
+    sourceTrackArtist: params.sourceTrackArtist,
+    refineOptions: params.refineOptions,
+    createdAt: Date.now(),
   };
 
-  jobsMap.set(jobId, job);
-  await persistJobManifest(job);
+  await fsp.writeFile(path.join(sessionDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+  uploadSessionsMap.set(uploadId, meta);
+  return { uploadId };
+}
 
-  pendingQueue.push(jobId);
-  pumpQueue();
+export async function appendStemUploadChunk(
+  uploadId: string,
+  chunkIndex: number,
+  chunkBuffer: Buffer
+): Promise<{ chunkIndex: number; totalChunks: number; bytes: number }> {
+  await initStemJobQueue();
+  const meta = await getUploadSessionMeta(uploadId);
+  if (!meta) {
+    throw new Error('上传会话不存在或已过期，请重新开始分离任务');
+  }
+  if (
+    !Number.isInteger(chunkIndex) ||
+    chunkIndex < 0 ||
+    chunkIndex >= meta.totalChunks
+  ) {
+    throw new Error(`分片索引越界 (${chunkIndex}/${meta.totalChunks})`);
+  }
+  if (!Buffer.isBuffer(chunkBuffer) || chunkBuffer.byteLength === 0) {
+    throw new Error(`分片 #${chunkIndex} 数据为空`);
+  }
 
-  return toPublicJob(job);
+  const chunksDir = path.join(UPLOADS_ROOT, meta.uploadId, 'chunks');
+  const partPath = path.join(chunksDir, `${chunkIndex}.part`);
+  const tmpPath = `${partPath}.tmp-${process.pid}-${Date.now()}`;
+  await fsp.writeFile(tmpPath, chunkBuffer);
+  await fsp.rename(tmpPath, partPath);
+
+  return {
+    chunkIndex,
+    totalChunks: meta.totalChunks,
+    bytes: chunkBuffer.byteLength,
+  };
+}
+
+export async function commitStemUploadSession(
+  uploadId: string
+): Promise<ServerStemJobPublic> {
+  await initStemJobQueue();
+  const meta = await getUploadSessionMeta(uploadId);
+  if (!meta) {
+    throw new Error('上传会话不存在或已过期，请重新发起分离任务');
+  }
+
+  const sessionDir = path.join(UPLOADS_ROOT, meta.uploadId);
+  const chunksDir = path.join(sessionDir, 'chunks');
+  const assembledPath = path.join(sessionDir, `assembled.${meta.ext}`);
+
+  let assembledBytes = 0;
+  for (let i = 0; i < meta.totalChunks; i++) {
+    const partPath = path.join(chunksDir, `${i}.part`);
+    if (!fs.existsSync(partPath)) {
+      throw new Error(`服务端缺少音频分片 #${i + 1}/${meta.totalChunks}，请重试上传`);
+    }
+    const stat = await fsp.stat(partPath);
+    assembledBytes += stat.size;
+  }
+
+  if (assembledBytes <= 0) {
+    throw new Error('合并后的音频分片为空');
+  }
+
+  const outStream = fs.createWriteStream(assembledPath);
+  let outStreamErr: Error | null = null;
+  const onOutError = (err: Error) => {
+    outStreamErr = err;
+  };
+  outStream.once('error', onOutError);
+
+  try {
+    for (let i = 0; i < meta.totalChunks; i++) {
+      const partPath = path.join(chunksDir, `${i}.part`);
+      const inStream = fs.createReadStream(partPath);
+      for await (const chunk of inStream) {
+        if (outStreamErr) throw outStreamErr;
+        if (!outStream.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = () => {
+              outStream.off('error', onWriteErr);
+              resolve();
+            };
+            const onWriteErr = (err: Error) => {
+              outStream.off('drain', onDrain);
+              reject(err);
+            };
+            outStream.once('drain', onDrain);
+            outStream.once('error', onWriteErr);
+          });
+        }
+      }
+      if (outStreamErr) throw outStreamErr;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      if (outStreamErr) {
+        reject(outStreamErr);
+        return;
+      }
+      const onFinish = () => {
+        outStream.off('error', onEndErr);
+        resolve();
+      };
+      const onEndErr = (err: Error) => {
+        outStream.off('finish', onFinish);
+        reject(err);
+      };
+      outStream.once('finish', onFinish);
+      outStream.once('error', onEndErr);
+      outStream.end();
+    });
+  } catch (err) {
+    outStream.destroy();
+    throw err;
+  } finally {
+    outStream.off('error', onOutError);
+  }
+
+  const job = await enqueueServerStemJobFromFile({
+    inputFilePath: assembledPath,
+    ext: meta.ext,
+    taskId: meta.taskId,
+    sourceTrackId: meta.sourceTrackId,
+    sourceTrackTitle: meta.sourceTrackTitle,
+    sourceTrackArtist: meta.sourceTrackArtist,
+    refineOptions: meta.refineOptions,
+  });
+
+  uploadSessionsMap.delete(meta.uploadId);
+  await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+  return job;
+}
+
+export async function abortStemUploadSession(uploadId: string): Promise<void> {
+  const safeId = uploadId.replace(/[^a-zA-Z0-9-]/g, '');
+  if (!safeId || safeId !== uploadId) return;
+  uploadSessionsMap.delete(uploadId);
+  await fsp.rm(path.join(UPLOADS_ROOT, safeId), { recursive: true, force: true }).catch(() => {});
 }
 
 export async function createCompletedRemoteStemJob(params: {
@@ -882,6 +861,9 @@ export async function pauseServerStemJob(jobId: string): Promise<ServerStemJobPu
   }
 
   job.paused = true;
+  if (activeRunningJobId === jobId && activeChildProc?.connected) {
+    activeChildProc.send({ type: 'pause' });
+  }
   if (job.status === 'queued') {
     job.status = 'paused';
     job.stageLabel = '已暂停分离（排队中）';
@@ -930,6 +912,9 @@ export async function cancelServerStemJob(jobId: string): Promise<ServerStemJobP
 
   job.cancelled = true;
   job.paused = false;
+  if (activeRunningJobId === jobId && activeChildProc?.connected) {
+    activeChildProc.send({ type: 'cancel' });
+  }
   if (job.status === 'queued' || job.status === 'paused' || job.status === 'interrupted') {
     job.status = 'cancelled';
     job.stageLabel = '任务已取消';
@@ -952,6 +937,9 @@ export async function deleteServerStemJob(jobId: string): Promise<boolean> {
   const job = jobsMap.get(jobId);
   if (!job) return false;
   job.cancelled = true;
+  if (activeRunningJobId === jobId && activeChildProc?.connected) {
+    activeChildProc.send({ type: 'cancel' });
+  }
   jobsMap.delete(jobId);
   await fsp.rm(job.jobDir, { recursive: true, force: true }).catch(() => {});
   return true;

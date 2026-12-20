@@ -1,17 +1,17 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import {
   Bot,
   Disc3,
   Film,
+  FlaskConical,
   FolderHeart,
   Image,
+  Layers,
   ListChecks,
   ListMusic,
   Maximize2,
   MessageSquareText,
   Minimize2,
-  Monitor,
-  MonitorOff,
   Palette,
   Pause,
   Play,
@@ -37,9 +37,11 @@ import { LibraryPage } from './pages/LibraryPage';
 import { LyricsPage } from './pages/LyricsPage';
 import { MvPage } from './pages/MvPage';
 import { MvStandalonePage } from './pages/MvStandalonePage';
+import { MusicLabPage } from './pages/MusicLabPage';
 import { PlayerPage } from './pages/PlayerPage';
 import { PlaylistsPage } from './pages/PlaylistsPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { StemsLibraryPage } from './pages/StemsLibraryPage';
 import { WebSongSearchPage } from './pages/WebSongSearchPage';
 import { AlbumCoverSearchPage } from './pages/AlbumCoverSearchPage';
 import { FontSearchPage } from './pages/FontSearchPage';
@@ -60,11 +62,13 @@ const NAV_ITEMS: {
   { id: 'search', label: '全网搜歌', shortLabel: '搜歌', icon: Search },
   { id: 'album-cover', label: '专辑搜索', shortLabel: '封面', icon: Image },
   { id: 'library', label: '我的音乐', shortLabel: '音乐', icon: FolderHeart },
+  { id: 'stems', label: '人声与伴奏', shortLabel: '音轨', icon: Layers },
   { id: 'playlists', label: '播放列表', shortLabel: '歌单', icon: ListMusic },
   { id: 'lyrics', label: '歌词中心', shortLabel: '歌词', icon: MessageSquareText },
   { id: 'mv', label: 'MV 剧场', shortLabel: 'MV', icon: Film },
   { id: 'ai-mv-sync', label: 'AI MV 对词', shortLabel: '对词', icon: Wand2 },
   { id: 'audio', label: '音质与音效', shortLabel: '音效', icon: SlidersHorizontal },
+  { id: 'music-lab', label: '音乐实验室', shortLabel: '实验室', icon: FlaskConical },
   { id: 'ai', label: 'AI 智能中心', shortLabel: 'AI', icon: Bot },
   { id: 'tasks', label: 'AI 任务中心', shortLabel: '任务', icon: ListChecks },
   { id: 'fonts', label: '字体搜索', shortLabel: '字体', icon: Type },
@@ -78,20 +82,32 @@ const PersistentMvStage: React.FC<{
   muted: boolean;
   volume: number;
   audioOnly: boolean;
-}> = React.memo(({ src, mvId, isPlaying, muted, volume, audioOnly }) => {
-  const { mvTargetTime, mvVideoMuted, mvAudioGain } = usePlaybackTime();
+  reducedMotion?: boolean;
+}> = React.memo(({ src, mvId, isPlaying, muted, volume, audioOnly, reducedMotion }) => {
+  const {
+    mvTargetTime,
+    mvVideoMuted,
+    mvAudioGain,
+    mvTransitionSeq,
+    mvTransitionKind,
+    getExpectedMvTargetTime,
+  } = usePlaybackTime();
   return (
     <MvStageLayer
       src={src}
       mvId={mvId}
       isPlaying={isPlaying}
       targetTime={mvTargetTime}
+      transitionSeq={mvTransitionSeq}
+      transitionKind={mvTransitionKind}
+      getExpectedTargetTime={getExpectedMvTargetTime}
       playbackRate={1}
       muted={mvVideoMuted || muted}
       audioGain={mvAudioGain}
       volume={volume}
       fullViewport={true}
       audioOnly={audioOnly}
+      reducedMotion={reducedMotion}
     />
   );
 });
@@ -110,18 +126,60 @@ const LuminaShell: React.FC = () => {
     isBrowserFullscreen,
     toggleFullscreen,
     exitFullscreen,
-    toggleBrowserFullscreen,
     exitBrowserFullscreen,
     activeMv,
     activeMvVideoUrl,
     standaloneMvConnected,
     muted,
     volume,
+    stemMetas,
   } = useMusic();
   const { runningCount, queuedCount } = useTaskCenter();
   const activeTaskCount = runningCount + queuedCount;
+  const stemTrackCount = useMemo(() => Object.keys(stemMetas).length, [stemMetas]);
   const mainScrollRef = useRef<HTMLElement | null>(null);
+  const lastFsClickRef = useRef<number>(0);
+  const fsSingleTimerRef = useRef<number | null>(null);
   const isLockedStage = activePage === 'player' || activePage === 'lyrics';
+
+  useEffect(() => {
+    return () => {
+      if (fsSingleTimerRef.current !== null) {
+        window.clearTimeout(fsSingleTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleUnifiedFullscreenClick = () => {
+    const now = Date.now();
+    const isRapidClick = now - lastFsClickRef.current < 340;
+    lastFsClickRef.current = now;
+
+    if (fsSingleTimerRef.current !== null) {
+      window.clearTimeout(fsSingleTimerRef.current);
+      fsSingleTimerRef.current = null;
+    }
+
+    if (isRapidClick) {
+      lastFsClickRef.current = 0;
+      void exitFullscreen();
+      void exitBrowserFullscreen();
+      return;
+    }
+
+    // Call requestFullscreen synchronously inside user gesture when entering browser fullscreen
+    if (!isBrowserFullscreen) {
+      void toggleFullscreen();
+      return;
+    }
+
+    // Already in browser fullscreen: brief wait distinguishes single-click (enter page fullscreen)
+    // from rapid double-click (exit browser fullscreen)
+    fsSingleTimerRef.current = window.setTimeout(() => {
+      fsSingleTimerRef.current = null;
+      void toggleFullscreen();
+    }, 280);
+  };
 
   useEffect(() => {
     if (mainScrollRef.current && !isLockedStage) {
@@ -193,11 +251,39 @@ const LuminaShell: React.FC = () => {
     }
   }, [customGlobalFont, customFontStack]);
 
+  useEffect(() => {
+    const root = document.documentElement;
+    if (personalization.enableGlassBlur === false) {
+      root.setAttribute('data-perf-blur', 'off');
+    } else {
+      root.removeAttribute('data-perf-blur');
+    }
+  }, [personalization.enableGlassBlur]);
+
+  const hasActiveMvStage = Boolean(
+    personalization.mvBackgroundEnabled !== false &&
+      activeMv &&
+      activeMvVideoUrl &&
+      !personalization.mvStandaloneOnly &&
+      !standaloneMvConnected
+  );
+  const showMvVisually =
+    hasActiveMvStage &&
+    activePage !== 'karaoke' &&
+    ((isFullscreen && activePage === 'player') ||
+      Boolean(personalization.mvShowOnMainPage));
+  const needsHiddenMvAudio = Boolean(
+    activeMv &&
+      ((!personalization.mvSkipIntro && activeMv.timeline.introEnabled) ||
+        (!personalization.mvSkipMidBreak && (activeMv.timeline.midBreaks?.length || 0) > 0) ||
+        (!personalization.mvSkipOutro && activeMv.timeline.outroEnabled))
+  );
+
   return (
     <div
       className={`relative flex flex-col md:flex-row h-full w-full overflow-hidden ${fontClass}`}
     >
-      {/* Real-time Audio-Reactive Liquid Fluid Background */}
+      {/* Real-time Audio-Reactive Liquid Fluid Background (auto-pauses when covered by fullscreen MV) */}
       <DynamicBackground
         palette={activePalette}
         isPlaying={isPlaying}
@@ -205,64 +291,51 @@ const LuminaShell: React.FC = () => {
         glowIntensity={personalization.glowIntensity}
         animationIntensity={personalization.animationIntensity}
         reducedMotion={Boolean(personalization.reducedMotion)}
+        showBlobs={personalization.showBackgroundBlobs !== false}
+        showRipples={personalization.showBackgroundRipples !== false}
         isFullscreen={isFullscreen}
+        paused={isFullscreen && showMvVisually}
       />
 
-      {/* Persistent MV Stage / Audio Layer: visible in fullscreen player (or main player when enabled), audio-only elsewhere so intro/mid-break/outro always have sound */}
-      {personalization.mvBackgroundEnabled !== false &&
-        activeMv &&
-        activeMvVideoUrl &&
-        !personalization.mvStandaloneOnly &&
-        !standaloneMvConnected && (() => {
-          const showMvVisually =
-            activePage !== 'karaoke' &&
-            ((isFullscreen && activePage === 'player') ||
-              Boolean(personalization.mvShowOnMainPage));
-          return (
-            <>
-              <PersistentMvStage
-                src={activeMvVideoUrl}
-                mvId={activeMv.id}
-                isPlaying={
-                  !showMvVisually &&
-                  !activeMv.timeline.introEnabled &&
-                  !(activeMv.timeline.midBreaks?.length > 0) &&
-                  !activeMv.timeline.outroEnabled
-                    ? false
-                    : isPlaying
-                }
-                muted={muted}
-                volume={volume}
-                audioOnly={!showMvVisually}
-              />
-              {showMvVisually && !isFullscreen && (
-                <div
-                  aria-hidden="true"
-                  className="fixed inset-0 z-0 pointer-events-none select-none bg-black/14"
-                />
-              )}
-            </>
-          );
-        })()}
+      {/* Persistent MV Stage / Audio Layer: visible in fullscreen player (or main player when enabled), audio-only elsewhere only when un-skipped theater phases need sound */}
+      {hasActiveMvStage && activeMv && activeMvVideoUrl && (
+        <>
+          <PersistentMvStage
+            src={activeMvVideoUrl}
+            mvId={activeMv.id}
+            isPlaying={!showMvVisually && !needsHiddenMvAudio ? false : isPlaying}
+            muted={muted}
+            volume={volume}
+            audioOnly={!showMvVisually}
+            reducedMotion={Boolean(personalization.reducedMotion)}
+          />
+          {showMvVisually && !isFullscreen && (
+            <div
+              aria-hidden="true"
+              className="fixed inset-0 z-0 pointer-events-none select-none bg-black/14"
+            />
+          )}
+        </>
+      )}
 
       {/* Desktop & Landscape Tablet Left Glass Navigation Rail */}
       {!isFullscreen && activePage !== 'karaoke' && (
         <aside
-          className={`hidden md:flex flex-col justify-between w-20 lg:w-60 shrink-0 h-full overflow-y-auto overflow-x-hidden lumina-scroll border-r p-3 lg:p-4 pb-[72px] lg:pb-[72px] z-20 transition-colors duration-300 ${
+          className={`hidden md:flex flex-col justify-between w-20 lg:w-60 shrink-0 h-full overflow-hidden border-r p-3 lg:p-4 pb-[76px] lg:pb-[76px] z-20 transition-colors duration-300 ${
             personalization.mvShowOnMainPage &&
             personalization.mvBackgroundEnabled !== false &&
             activeMv &&
             activeMvVideoUrl
               ? 'bg-black/[0.05] backdrop-blur-[2px] border-white/[0.08] [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]'
-              : 'bg-black/25 backdrop-blur-2xl border-white/10'
+              : 'bg-black/25 backdrop-blur-lg border-white/10'
           }`}
         >
-        <div className="space-y-6">
+        <div className="flex-1 min-h-0 flex flex-col gap-3">
           {/* Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => setActivePage('player')}
-            className="w-full flex items-center justify-center lg:justify-start gap-3 px-2 py-2 cursor-pointer"
+            className="w-full shrink-0 flex items-center justify-center lg:justify-start gap-3 px-2 py-1.5 cursor-pointer"
           >
             <div
               className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 shadow-lg"
@@ -278,7 +351,10 @@ const LuminaShell: React.FC = () => {
           </button>
 
           {/* Navigation Items */}
-          <nav aria-label="主导航" className="space-y-1.5">
+          <nav
+            aria-label="主导航"
+            className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden lumina-scroll space-y-1 pr-0.5"
+          >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activePage === item.id;
@@ -288,14 +364,14 @@ const LuminaShell: React.FC = () => {
                   type="button"
                   onClick={() => setActivePage(item.id)}
                   title={item.label}
-                  className={`w-full min-h-[44px] flex items-center justify-center lg:justify-start gap-3 px-3 py-2.5 rounded-2xl text-sm font-medium transition-all cursor-pointer whitespace-nowrap ${
+                  className={`w-full min-h-[38px] flex items-center justify-center lg:justify-start gap-3 px-3 py-1.5 rounded-2xl text-sm font-medium transition-all cursor-pointer whitespace-nowrap ${
                     active
                       ? 'bg-white/14 text-white shadow-sm border border-white/12'
                       : 'text-white/60 hover:text-white hover:bg-white/[0.06] border border-transparent'
                   }`}
                 >
                   <Icon
-                    className="w-5 h-5 shrink-0"
+                    className="w-[18px] h-[18px] shrink-0"
                     style={active ? { color: activePalette.primary } : undefined}
                   />
                   <span
@@ -309,20 +385,25 @@ const LuminaShell: React.FC = () => {
                       {activeTaskCount}
                     </span>
                   )}
+                  {item.id === 'stems' && stemTrackCount > 0 && (
+                    <span className="hidden lg:inline font-mono-tabular text-xs font-semibold text-white/75">
+                      {stemTrackCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </nav>
         </div>
 
-        <div className="space-y-2.5">
+        <div className="shrink-0 pt-2 space-y-2.5">
           {/* Mini Docked Now-Playing Control on Sidebar when away from Player */}
           {currentTrack && activePage !== 'player' && (
-            <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-2.5 flex items-center gap-2.5">
+            <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-2 flex items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => setActivePage('player')}
-                className="w-10 h-10 rounded-xl overflow-hidden shrink-0 bg-white/10 cursor-pointer"
+                className="w-9 h-9 rounded-xl overflow-hidden shrink-0 bg-white/10 cursor-pointer"
               >
                 {currentTrack.coverDataUrl && (
                   <img
@@ -377,11 +458,13 @@ const LuminaShell: React.FC = () => {
         {activePage === 'search' && <WebSongSearchPage />}
         {activePage === 'album-cover' && <AlbumCoverSearchPage />}
         {activePage === 'library' && <LibraryPage />}
+        {activePage === 'stems' && <StemsLibraryPage />}
         {activePage === 'playlists' && <PlaylistsPage />}
         {activePage === 'lyrics' && <LyricsPage />}
         {activePage === 'mv' && <MvPage />}
         {activePage === 'ai-mv-sync' && <AiMvLyricsSyncPage />}
         {activePage === 'audio' && <AudioDspPage />}
+        {activePage === 'music-lab' && <MusicLabPage />}
         {activePage === 'ai' && <AiCenterPage />}
         {activePage === 'tasks' && <AiTasksPage />}
         {activePage === 'fonts' && <FontSearchPage />}
@@ -403,28 +486,11 @@ const LuminaShell: React.FC = () => {
         </button>
       )}
 
-      {/* Floating Bottom-Left Fullscreen & Browser Fullscreen Controls (iOS 27 Liquid Glass) */}
+      {/* Unified Floating Bottom-Left Fullscreen Control (iOS 27 Liquid Glass) */}
       {!isFullscreen && activePage !== 'karaoke' && (
-        <div className="fixed bottom-16 md:bottom-4 left-3 z-30 flex items-center gap-2.5">
+        <div className="fixed bottom-16 md:bottom-4 left-3 z-30 flex items-center">
           <LiquidGlassButton
-            onClick={toggleFullscreen}
-            texture={personalization.liquidButtonTexture || 'crystal'}
-            tint={personalization.liquidButtonTint || 'cover'}
-            motion={personalization.liquidButtonMotion || 'jelly'}
-            size="md"
-            title={
-              isBrowserFullscreen
-                ? '进入全屏展示'
-                : '非浏览器全屏时优先开启浏览器全屏，再次点击进入全屏展示'
-            }
-            aria-label="全屏展示"
-          >
-            <Maximize2 className="w-3.5 h-3.5 shrink-0" />
-            <span>全屏展示</span>
-          </LiquidGlassButton>
-
-          <LiquidGlassButton
-            onClick={isBrowserFullscreen ? exitBrowserFullscreen : toggleBrowserFullscreen}
+            onClick={handleUnifiedFullscreenClick}
             texture={personalization.liquidButtonTexture || 'crystal'}
             tint={personalization.liquidButtonTint || 'cover'}
             motion={personalization.liquidButtonMotion || 'jelly'}
@@ -432,17 +498,13 @@ const LuminaShell: React.FC = () => {
             size="md"
             title={
               isBrowserFullscreen
-                ? '退出浏览器全屏（恢复浏览器顶部标签与地址栏）'
-                : '浏览器全屏显示（隐藏顶部标签与地址栏，保留当前网页界面）'
+                ? '点击进入全屏展示，快速双击退出浏览器全屏'
+                : '点击开启浏览器全屏，再次点击进入全屏展示，快速双击退出浏览器全屏'
             }
-            aria-label={isBrowserFullscreen ? '退出浏览器全屏' : '浏览器全屏'}
+            aria-label="全屏展示"
           >
-            {isBrowserFullscreen ? (
-              <MonitorOff className="w-3.5 h-3.5 shrink-0 text-rose-200" />
-            ) : (
-              <Monitor className="w-3.5 h-3.5 shrink-0" />
-            )}
-            <span>{isBrowserFullscreen ? '退出浏览器全屏' : '浏览器全屏'}</span>
+            <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+            <span>全屏展示</span>
           </LiquidGlassButton>
         </div>
       )}

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { LyricJumpStyle, LyricLine } from '../../types/music';
 import { findActiveLyricIndex, parseLrc } from '../../utils/lrcParser';
+import { classifyLyricLeap } from '../../utils/motionTransitions';
 
 interface FullscreenThreeLineLyricsProps {
   lyricsRaw?: string;
@@ -8,6 +9,7 @@ interface FullscreenThreeLineLyricsProps {
   offsetMs?: number;
   liquidGlassActive?: boolean;
   jumpStyle?: LyricJumpStyle;
+  reducedMotion?: boolean;
 }
 
 type FlowDirection = 'forward' | 'backward' | 'none';
@@ -16,20 +18,24 @@ interface LyricSlotProps {
   line: LyricLine | null;
   role: 'prev' | 'current' | 'next';
   flowDirection: FlowDirection;
+  isBigLeap: boolean;
   staggerMs: number;
   introWaiting?: boolean;
   liquidGlassActive?: boolean;
   jumpStyle: LyricJumpStyle;
+  reducedMotion?: boolean;
 }
 
 const LyricSlot: React.FC<LyricSlotProps> = ({
   line,
   role,
   flowDirection,
+  isBigLeap,
   staggerMs,
   introWaiting,
   liquidGlassActive = false,
   jumpStyle,
+  reducedMotion = false,
 }) => {
   if (!line) {
     return (
@@ -47,12 +53,17 @@ const LyricSlot: React.FC<LyricSlotProps> = ({
   }
 
   const isCurrent = role === 'current';
-  const flowAnimClass =
-    flowDirection === 'forward'
-      ? `lumina-lyric-jump-${jumpStyle}-forward`
-      : flowDirection === 'backward'
-      ? `lumina-lyric-jump-${jumpStyle}-backward`
-      : '';
+  const flowAnimClass = reducedMotion
+    ? ''
+    : flowDirection === 'forward'
+    ? isBigLeap
+      ? 'lumina-three-line-leap-forward'
+      : `lumina-lyric-jump-${jumpStyle}-forward`
+    : flowDirection === 'backward'
+    ? isBigLeap
+      ? 'lumina-three-line-leap-backward'
+      : `lumina-lyric-jump-${jumpStyle}-backward`
+    : '';
 
   return (
     <div
@@ -121,6 +132,7 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
   offsetMs = 0,
   liquidGlassActive = false,
   jumpStyle = 'silk',
+  reducedMotion = false,
 }) => {
   const parsed = useMemo(() => parseLrc(lyricsRaw), [lyricsRaw]);
 
@@ -134,10 +146,12 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
     idx: number;
     raw: string | undefined;
     dir: FlowDirection;
+    isBigLeap: boolean;
   }>({
     idx: activeIdx,
     raw: lyricsRaw,
     dir: 'none',
+    isBigLeap: false,
   });
 
   if (flowState.raw !== lyricsRaw) {
@@ -145,8 +159,10 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
       idx: activeIdx,
       raw: lyricsRaw,
       dir: 'none',
+      isBigLeap: false,
     });
   } else if (flowState.idx !== activeIdx) {
+    const leap = classifyLyricLeap(flowState.idx, activeIdx);
     setFlowState({
       idx: activeIdx,
       raw: lyricsRaw,
@@ -154,6 +170,7 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
         flowState.idx >= 0 && activeIdx < flowState.idx
           ? 'backward'
           : 'forward',
+      isBigLeap: leap.isBigLeap,
     });
   }
 
@@ -191,26 +208,32 @@ export const FullscreenThreeLineLyrics: React.FC<FullscreenThreeLineLyricsProps>
           line={prevLine}
           role="prev"
           flowDirection={flowState.dir}
+          isBigLeap={flowState.isBigLeap}
           staggerMs={isBackward ? 90 : 0}
           liquidGlassActive={liquidGlassActive}
           jumpStyle={jumpStyle}
+          reducedMotion={reducedMotion}
         />
         <LyricSlot
           line={currentLine}
           role="current"
           flowDirection={flowState.dir}
+          isBigLeap={flowState.isBigLeap}
           staggerMs={45}
           introWaiting={isIntroWaiting}
           liquidGlassActive={liquidGlassActive}
           jumpStyle={jumpStyle}
+          reducedMotion={reducedMotion}
         />
         <LyricSlot
           line={nextLine}
           role="next"
           flowDirection={flowState.dir}
+          isBigLeap={flowState.isBigLeap}
           staggerMs={isBackward ? 0 : 90}
           liquidGlassActive={liquidGlassActive}
           jumpStyle={jumpStyle}
+          reducedMotion={reducedMotion}
         />
       </div>
     </div>

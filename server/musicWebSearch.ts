@@ -1,7 +1,7 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 
-export type WebMusicSourceId = 'netease' | 'joox' | 'kuwo' | 'audius';
+export type WebMusicSourceId = 'netease' | 'joox' | 'kuwo' | 'kugou' | 'audius';
 
 export interface WebSongSearchResult {
   id: string;
@@ -31,8 +31,8 @@ export interface WebSongResolveResult {
   error?: string;
 }
 
-const SEARCH_TIMEOUT_MS = 6500;
-const RESOLVE_TIMEOUT_MS = 6500;
+const SEARCH_TIMEOUT_MS = 7500;
+const RESOLVE_TIMEOUT_MS = 7500;
 const GDSTUDIO_API = 'https://music-api.gdstudio.xyz/api.php';
 
 function isPrivateOrBlockedIp(ip: string): boolean {
@@ -100,6 +100,27 @@ function decodeHtmlEntities(str: string): string {
     .replace(/&#39;/gi, "'")
     .replace(/\\u0026/gi, '&')
     .trim();
+}
+
+function normalizeForMatch(s: string): string {
+  return (s || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]|（[^）]*）/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatLrcTag(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(safe / 60);
+  const rem = safe - mins * 60;
+  const secs = Math.floor(rem);
+  const cs = Math.min(99, Math.round((rem - secs) * 100));
+  return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(
+    2,
+    '0'
+  )}]`;
 }
 
 /**
@@ -176,56 +197,125 @@ interface GdStudioSearchItem {
 }
 
 async function searchGdStudioSource(
-  source: 'netease' | 'joox',
+  source: 'netease' | 'joox' | 'kugou',
   query: string,
   count: number,
   signal: AbortSignal
 ): Promise<WebSongSearchResult[]> {
-  const url = `${GDSTUDIO_API}?types=search&source=${source}&name=${encodeURIComponent(
-    query
-  )}&count=${count}`;
-  const res = await fetch(url, {
-    signal,
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-      Accept: 'application/json',
-    },
-  });
-  if (!res.ok) return [];
-  const data = (await res.json()) as unknown;
-  if (!Array.isArray(data)) return [];
-
-  const sourceLabel = source === 'netease' ? '网易云音乐' : 'JOOX 曲库';
-  return (data as GdStudioSearchItem[])
-    .filter((item) => item && item.name && (item.url_id || item.id))
-    .slice(0, count)
-    .map((item) => {
-      const urlId = String(item.url_id ?? item.id ?? '');
-      const artistStr = Array.isArray(item.artist)
-        ? item.artist.join(' / ')
-        : typeof item.artist === 'string'
-        ? item.artist
-        : '未知歌手';
-      const picId = item.pic_id ? String(item.pic_id) : undefined;
-      const picUrl =
-        source === 'joox' && picId
-          ? `https://image.joox.com/JOOXcover/0/${encodeURIComponent(picId)}/500`
-          : undefined;
-
-      return {
-        id: `${source}:${urlId}`,
-        source,
-        sourceLabel,
-        title: decodeHtmlEntities(String(item.name || '')),
-        artist: decodeHtmlEntities(artistStr),
-        album: decodeHtmlEntities(String(item.album || '')),
-        picId,
-        picUrl,
-        urlId,
-        lyricId: item.lyric_id ? String(item.lyric_id) : urlId,
-      };
+  try {
+    const url = `${GDSTUDIO_API}?types=search&source=${source}&name=${encodeURIComponent(
+      query
+    )}&count=${count}`;
+    const res = await fetch(url, {
+      signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
     });
+    if (!res.ok) return [];
+    const data = (await res.json()) as unknown;
+    if (!Array.isArray(data)) return [];
+
+    const sourceLabel =
+      source === 'netease' ? '网易云音乐' : source === 'joox' ? 'JOOX 曲库' : '酷狗音乐';
+    return (data as GdStudioSearchItem[])
+      .filter((item) => item && item.name && (item.url_id || item.id))
+      .slice(0, count)
+      .map((item) => {
+        const urlId = String(item.url_id ?? item.id ?? '');
+        const artistStr = Array.isArray(item.artist)
+          ? item.artist.join(' / ')
+          : typeof item.artist === 'string'
+          ? item.artist
+          : '未知歌手';
+        const picId = item.pic_id ? String(item.pic_id) : undefined;
+        const picUrl =
+          source === 'joox' && picId
+            ? `https://image.joox.com/JOOXcover/0/${encodeURIComponent(picId)}/500`
+            : undefined;
+
+        return {
+          id: `${source}:${urlId}`,
+          source,
+          sourceLabel,
+          title: decodeHtmlEntities(String(item.name || '')),
+          artist: decodeHtmlEntities(artistStr),
+          album: decodeHtmlEntities(String(item.album || '')),
+          picId,
+          picUrl,
+          urlId,
+          lyricId: item.lyric_id ? String(item.lyric_id) : urlId,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function searchNeteaseDirect(
+  query: string,
+  count: number,
+  signal: AbortSignal
+): Promise<WebSongSearchResult[]> {
+  try {
+    const url = `https://music.163.com/api/search/get?s=${encodeURIComponent(
+      query
+    )}&type=1&limit=${count}`;
+    const res = await fetch(url, {
+      signal,
+      headers: {
+        Referer: 'https://music.163.com/',
+        'User-Agent': 'Mozilla/5.0',
+      },
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      result?: {
+        songs?: Array<{
+          id?: number;
+          name?: string;
+          duration?: number;
+          artists?: Array<{ name?: string }>;
+          album?: { name?: string; picUrl?: string };
+        }>;
+      };
+    };
+    const songs = json.result?.songs || [];
+    return songs
+      .filter((s) => s && s.id && s.name)
+      .slice(0, count)
+      .map((s) => {
+        const rawPic = s.album?.picUrl;
+        const picUrl =
+          rawPic && !rawPic.includes('5639395138885805')
+            ? `${rawPic.replace(/^http:\/\//i, 'https://').split('?')[0]}?param=600y600`
+            : undefined;
+        const artistStr = (s.artists || [])
+          .map((a) => a.name || '')
+          .filter(Boolean)
+          .join(' / ');
+        const urlId = String(s.id);
+        return {
+          id: `netease:${urlId}`,
+          source: 'netease',
+          sourceLabel: '网易云音乐',
+          title: decodeHtmlEntities(s.name || ''),
+          artist: decodeHtmlEntities(artistStr || '未知歌手'),
+          album: decodeHtmlEntities(s.album?.name || ''),
+          durationSec:
+            typeof s.duration === 'number' && s.duration > 0
+              ? Math.round(s.duration / 1000)
+              : undefined,
+          picUrl,
+          urlId,
+          lyricId: urlId,
+        };
+      });
+  } catch {
+    return [];
+  }
 }
 
 async function searchKuwo(
@@ -233,53 +323,117 @@ async function searchKuwo(
   count: number,
   signal: AbortSignal
 ): Promise<WebSongSearchResult[]> {
-  const url = `https://search.kuwo.cn/r.s?all=${encodeURIComponent(
-    query
-  )}&ft=music&client=kt&cluster=0&pn=0&rn=${count}&rformat=json&encoding=utf8`;
-  const res = await fetch(url, {
-    signal,
-    headers: {
-      'User-Agent': 'Mozilla/5.0',
-      Referer: 'https://www.kuwo.cn/',
-    },
-  });
-  if (!res.ok) return [];
-  const text = await res.text();
-  const parsed = parseKuwoPseudoJson(text);
-  const list = Array.isArray(parsed?.abslist)
-    ? (parsed.abslist as Record<string, unknown>[])
-    : [];
+  try {
+    const url = `https://search.kuwo.cn/r.s?all=${encodeURIComponent(
+      query
+    )}&ft=music&client=kt&cluster=0&pn=0&rn=${count}&rformat=json&encoding=utf8`;
+    const res = await fetch(url, {
+      signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        Referer: 'https://www.kuwo.cn/',
+      },
+    });
+    if (!res.ok) return [];
+    const text = await res.text();
+    const parsed = parseKuwoPseudoJson(text);
+    const list = Array.isArray(parsed?.abslist)
+      ? (parsed.abslist as Record<string, unknown>[])
+      : [];
 
-  return list
-    .map((item): WebSongSearchResult | null => {
-      const rawId = String(item.MUSICRID || item.DC_TARGETID || '').replace(/^MUSIC_/, '');
-      const title = decodeHtmlEntities(String(item.SONGNAME || item.NAME || ''));
-      if (!rawId || !title) return null;
-      const artist = decodeHtmlEntities(String(item.ARTIST || '未知歌手'));
-      const album = decodeHtmlEntities(String(item.ALBUM || ''));
-      const durationNum = Number(item.DURATION);
-      const shortPic = String(item.web_albumpic_short || item.hts_MVPIC || '').trim();
-      let picUrl: string | undefined;
-      if (shortPic.startsWith('http')) {
-        picUrl = shortPic;
-      } else if (shortPic) {
-        picUrl = `https://img2.kuwo.cn/star/albumcover/${shortPic.replace(/^\/+/, '')}`;
-      }
+    return list
+      .map((item): WebSongSearchResult | null => {
+        const rawId = String(item.MUSICRID || item.DC_TARGETID || '').replace(/^MUSIC_/, '');
+        const title = decodeHtmlEntities(String(item.SONGNAME || item.NAME || ''));
+        if (!rawId || !title) return null;
+        const artist = decodeHtmlEntities(String(item.ARTIST || '未知歌手'));
+        const album = decodeHtmlEntities(String(item.ALBUM || ''));
+        const durationNum = Number(item.DURATION);
+        const shortPic = String(item.web_albumpic_short || item.hts_MVPIC || '').trim();
+        let picUrl: string | undefined;
+        if (shortPic.startsWith('http')) {
+          picUrl = shortPic;
+        } else if (shortPic) {
+          picUrl = `https://img2.kuwo.cn/star/albumcover/${shortPic.replace(/^\/+/, '')}`;
+        }
+        if (picUrl) {
+          picUrl = picUrl.replace(/\/(120|240|300)\//, '/500/');
+        }
 
-      return {
-        id: `kuwo:${rawId}`,
-        source: 'kuwo',
-        sourceLabel: '酷我音乐',
-        title,
-        artist,
-        album,
-        durationSec: Number.isFinite(durationNum) && durationNum > 0 ? durationNum : undefined,
-        picUrl,
-        urlId: rawId,
-        lyricId: rawId,
+        return {
+          id: `kuwo:${rawId}`,
+          source: 'kuwo',
+          sourceLabel: '酷我音乐',
+          title,
+          artist,
+          album,
+          durationSec: Number.isFinite(durationNum) && durationNum > 0 ? durationNum : undefined,
+          picUrl,
+          urlId: rawId,
+          lyricId: rawId,
+        };
+      })
+      .filter((x): x is WebSongSearchResult => x !== null);
+  } catch {
+    return [];
+  }
+}
+
+async function searchKugou(
+  query: string,
+  count: number,
+  signal: AbortSignal
+): Promise<WebSongSearchResult[]> {
+  try {
+    const url = `https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${encodeURIComponent(
+      query
+    )}&page=1&pagesize=${count}&showtype=1`;
+    const res = await fetch(url, {
+      signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      data?: {
+        info?: Array<{
+          songname?: string;
+          singername?: string;
+          album_name?: string;
+          duration?: number;
+          hash?: string;
+          album_id?: string | number;
+        }>;
       };
-    })
-    .filter((x): x is WebSongSearchResult => x !== null);
+    };
+    const items = json.data?.info || [];
+    return items
+      .filter((item) => item && item.hash && item.songname)
+      .slice(0, count)
+      .map((item) => {
+        const hash = String(item.hash || '').trim();
+        const albumId = item.album_id ? String(item.album_id).trim() : '';
+        return {
+          id: `kugou:${hash}`,
+          source: 'kugou',
+          sourceLabel: '酷狗音乐',
+          title: decodeHtmlEntities(item.songname || ''),
+          artist: decodeHtmlEntities(item.singername || '未知歌手'),
+          album: decodeHtmlEntities(item.album_name || ''),
+          durationSec:
+            typeof item.duration === 'number' && Number.isFinite(item.duration)
+              ? item.duration
+              : undefined,
+          picId: albumId || undefined,
+          urlId: hash,
+          lyricId: albumId ? `${hash}:${albumId}` : hash,
+        };
+      });
+  } catch {
+    return [];
+  }
 }
 
 async function searchAudius(
@@ -287,66 +441,100 @@ async function searchAudius(
   count: number,
   signal: AbortSignal
 ): Promise<WebSongSearchResult[]> {
-  const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(
-    query
-  )}&app_name=LUMINA&limit=${count}`;
-  const res = await fetch(url, {
-    signal,
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) return [];
-  const json = (await res.json()) as {
-    data?: Array<{
-      id?: string;
-      title?: string;
-      duration?: number;
-      user?: { name?: string };
-      artwork?: { '480x480'?: string; '150x150'?: string };
-      genre?: string;
-    }>;
-  };
-  const items = Array.isArray(json.data) ? json.data : [];
-  return items
-    .filter((t) => t && t.id && t.title)
-    .slice(0, count)
-    .map((t) => ({
-      id: `audius:${t.id}`,
-      source: 'audius',
-      sourceLabel: 'Audius 全球曲库',
-      title: String(t.title || ''),
-      artist: String(t.user?.name || 'Independent Artist'),
-      album: String(t.genre || 'Single'),
-      durationSec:
-        typeof t.duration === 'number' && Number.isFinite(t.duration) ? t.duration : undefined,
-      picUrl: t.artwork?.['480x480'] || t.artwork?.['150x150'],
-      urlId: String(t.id),
-    }));
+  try {
+    const url = `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(
+      query
+    )}&app_name=LUMINA&limit=${count}`;
+    const res = await fetch(url, {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      data?: Array<{
+        id?: string;
+        title?: string;
+        duration?: number;
+        user?: { name?: string };
+        artwork?: { '1000x1000'?: string; '480x480'?: string; '150x150'?: string };
+        genre?: string;
+      }>;
+    };
+    const items = Array.isArray(json.data) ? json.data : [];
+    return items
+      .filter((t) => t && t.id && t.title)
+      .slice(0, count)
+      .map((t) => ({
+        id: `audius:${t.id}`,
+        source: 'audius',
+        sourceLabel: 'Audius 全球曲库',
+        title: String(t.title || ''),
+        artist: String(t.user?.name || 'Independent Artist'),
+        album: String(t.genre || 'Single'),
+        durationSec:
+          typeof t.duration === 'number' && Number.isFinite(t.duration) ? t.duration : undefined,
+        picUrl: t.artwork?.['1000x1000'] || t.artwork?.['480x480'] || t.artwork?.['150x150'],
+        urlId: String(t.id),
+      }));
+  } catch {
+    return [];
+  }
 }
 
 function scoreMatch(item: WebSongSearchResult, query: string): number {
-  const q = query.trim().toLowerCase();
-  const title = item.title.toLowerCase();
-  const artist = item.artist.toLowerCase();
+  const nq = normalizeForMatch(query);
+  const title = normalizeForMatch(item.title);
+  const artist = normalizeForMatch(item.artist);
+  const album = normalizeForMatch(item.album);
+  const combined = `${title} ${artist} ${album}`.trim();
+  const tokens = nq.split(' ').filter((t) => t.length >= 1);
+
   let score = 0;
 
-  if (title === q) score += 100;
-  else if (title.startsWith(q)) score += 60;
-  else if (title.includes(q)) score += 35;
+  if (title === nq) score += 110;
+  else if (title.startsWith(nq) && nq.length > 0) score += 68;
+  else if (nq.length > 0 && title.includes(nq)) score += 42;
 
-  if (`${title} ${artist}`.includes(q) || q.includes(title)) score += 25;
+  if (nq.length > 0 && artist === nq) score += 70;
+  else if (nq.length > 0 && artist.includes(nq)) score += 32;
 
-  // Prefer original recordings over covers/remixes unless explicitly searched
-  const isCoverOrRemix = /(翻唱|cover|remix|dj|伴奏|铃声|live|现场|女声版|男声版)/i.test(
-    item.title
-  );
-  if (!isCoverOrRemix && !/(cover|remix|dj|伴奏|铃声)/i.test(q)) {
-    score += 20;
+  if (tokens.length > 1) {
+    let matched = 0;
+    for (const tok of tokens) {
+      if (title.includes(tok)) {
+        matched += 1.15;
+      } else if (artist.includes(tok)) {
+        matched += 1.0;
+      } else if (album.includes(tok)) {
+        matched += 0.55;
+      }
+    }
+    score += Math.round((Math.min(tokens.length, matched) / tokens.length) * 65);
+    if (matched >= tokens.length) score += 28;
+  } else if (combined.includes(nq) || (title.length >= 2 && nq.includes(title))) {
+    score += 24;
   }
 
-  // Slight source priority for full 320kbps MP3 reliability
-  if (item.source === 'joox') score += 12;
+  // Prefer original recordings over covers/remixes unless explicitly searched
+  const wantsSpecial = /(翻唱|cover|remix|dj|伴奏|铃声|live|现场|女声版|男声版|纯音乐|instrumental)/i.test(
+    query
+  );
+  const isCoverOrRemix = /(翻唱|cover|remix|dj|伴奏|铃声|live|现场|女声版|男声版|串烧|sped\s*up|slowed)/i.test(
+    item.title
+  );
+  if (!wantsSpecial) {
+    score += isCoverOrRemix ? -24 : 22;
+  }
+
+  // Metadata completeness bonus
+  if (item.picUrl) score += 6;
+  if (item.durationSec && item.durationSec >= 90) score += 5;
+
+  // Slight source reliability priority
+  if (item.source === 'joox') score += 10;
   else if (item.source === 'netease') score += 10;
   else if (item.source === 'kuwo') score += 8;
+  else if (item.source === 'kugou') score += 7;
 
   return score;
 }
@@ -362,36 +550,145 @@ export async function searchSongsAcrossWeb(
   const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
 
   try {
-    const want = (s: WebMusicSourceId) => !sourceFilter || sourceFilter === 'all' || sourceFilter === s;
+    const want = (s: WebMusicSourceId) =>
+      !sourceFilter || sourceFilter === 'all' || sourceFilter === s;
 
     const tasks: Promise<WebSongSearchResult[]>[] = [];
-    if (want('joox')) tasks.push(searchGdStudioSource('joox', trimmed, 10, controller.signal));
-    if (want('netease')) tasks.push(searchGdStudioSource('netease', trimmed, 10, controller.signal));
-    if (want('kuwo')) tasks.push(searchKuwo(trimmed, 8, controller.signal));
-    if (want('audius')) tasks.push(searchAudius(trimmed, 5, controller.signal));
+    if (want('joox')) tasks.push(searchGdStudioSource('joox', trimmed, 16, controller.signal));
+    if (want('netease')) {
+      tasks.push(searchNeteaseDirect(trimmed, 16, controller.signal));
+      tasks.push(searchGdStudioSource('netease', trimmed, 14, controller.signal));
+    }
+    if (want('kuwo')) tasks.push(searchKuwo(trimmed, 15, controller.signal));
+    if (want('kugou')) tasks.push(searchKugou(trimmed, 14, controller.signal));
+    if (want('audius')) tasks.push(searchAudius(trimmed, 10, controller.signal));
 
     const settled = await Promise.allSettled(tasks);
-    const merged: WebSongSearchResult[] = [];
-    const seenIds = new Set<string>();
+    const byId = new Map<string, WebSongSearchResult>();
 
     for (const s of settled) {
       if (s.status !== 'fulfilled') continue;
       for (const item of s.value) {
-        if (seenIds.has(item.id)) continue;
-        seenIds.add(item.id);
-        merged.push(item);
+        const existing = byId.get(item.id);
+        if (!existing) {
+          byId.set(item.id, item);
+        } else {
+          // Merge richer metadata (durationSec, high-res picUrl, album, picId) when both APIs return the same track
+          byId.set(item.id, {
+            ...existing,
+            durationSec: existing.durationSec || item.durationSec,
+            picUrl: existing.picUrl || item.picUrl,
+            picId: existing.picId || item.picId,
+            album: existing.album || item.album,
+            lyricId: existing.lyricId || item.lyricId,
+          });
+        }
       }
     }
 
+    const merged = Array.from(byId.values());
     merged.sort((a, b) => scoreMatch(b, trimmed) - scoreMatch(a, trimmed));
-    return merged.slice(0, 32);
+
+    return merged.slice(0, 60);
   } finally {
     clearTimeout(timer);
   }
 }
 
+async function fetchNeteaseDirectMeta(
+  songId: string,
+  signal: AbortSignal
+): Promise<{ coverUrl?: string; lyricsRaw?: string }> {
+  const headers = {
+    Referer: 'https://music.163.com/',
+    'User-Agent': 'Mozilla/5.0',
+  };
+  const [detailRes, lyricRes] = await Promise.allSettled([
+    fetch(
+      `https://music.163.com/api/song/detail/?id=${encodeURIComponent(songId)}&ids=[${encodeURIComponent(
+        songId
+      )}]`,
+      { signal, headers }
+    ),
+    fetch(
+      `https://music.163.com/api/song/lyric?id=${encodeURIComponent(songId)}&lv=1&tv=1`,
+      { signal, headers }
+    ),
+  ]);
+
+  let coverUrl: string | undefined;
+  if (detailRes.status === 'fulfilled' && detailRes.value.ok) {
+    try {
+      const json = (await detailRes.value.json()) as {
+        songs?: Array<{ album?: { picUrl?: string } }>;
+      };
+      const rawPic = json.songs?.[0]?.album?.picUrl;
+      if (rawPic && !rawPic.includes('5639395138885805')) {
+        coverUrl = `${rawPic.replace(/^http:\/\//i, 'https://').split('?')[0]}?param=800y800`;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  let lyricsRaw: string | undefined;
+  if (lyricRes.status === 'fulfilled' && lyricRes.value.ok) {
+    try {
+      const json = (await lyricRes.value.json()) as {
+        lrc?: { lyric?: string };
+      };
+      const orig = json.lrc?.lyric?.trim();
+      if (orig) lyricsRaw = orig;
+    } catch {
+      // ignore
+    }
+  }
+
+  return { coverUrl, lyricsRaw };
+}
+
+async function fetchKuwoDirectLyrics(
+  cleanId: string,
+  signal: AbortSignal
+): Promise<string | undefined> {
+  try {
+    const res = await fetch(
+      `https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodeURIComponent(cleanId)}`,
+      {
+        signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          Referer: 'https://m.kuwo.cn/',
+        },
+      }
+    );
+    if (!res.ok) return undefined;
+    const json = (await res.json()) as {
+      data?: {
+        lrclist?: Array<{ time?: string; lineLyric?: string }>;
+      };
+    };
+    const lrclist = json.data?.lrclist;
+    if (!Array.isArray(lrclist) || lrclist.length < 2) return undefined;
+    const lines: string[] = [];
+    for (const row of lrclist) {
+      const text = decodeHtmlEntities(String(row.lineLyric || '')).trim();
+      if (!text) continue;
+      const sec = Number(row.time);
+      if (Number.isFinite(sec) && sec >= 0) {
+        lines.push(`${formatLrcTag(sec)}${text}`);
+      } else {
+        lines.push(text);
+      }
+    }
+    return lines.length >= 2 ? lines.join('\n') : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function resolveGdStudioAudio(
-  source: 'netease' | 'joox',
+  source: 'netease' | 'joox' | 'kugou',
   urlId: string,
   picId: string | undefined,
   lyricId: string | undefined,
@@ -434,7 +731,7 @@ async function resolveGdStudioAudio(
   }
 
   // Fetch cover & lyrics in parallel (non-fatal)
-  const [coverUrl, lyricsRaw] = await Promise.all([
+  const [gdCover, gdLyrics, directNeteaseMeta] = await Promise.all([
     (async () => {
       if (!picId) return undefined;
       if (source === 'joox') {
@@ -462,12 +759,14 @@ async function resolveGdStudioAudio(
         if (!lr.ok) return undefined;
         const lj = (await lr.json()) as { lyric?: string; tlyric?: string };
         const orig = lj.lyric?.trim();
-        if (!orig) return undefined;
-        return orig;
+        return orig || undefined;
       } catch {
         return undefined;
       }
     })(),
+    source === 'netease'
+      ? fetchNeteaseDirectMeta(urlId, signal)
+      : Promise.resolve({ coverUrl: undefined, lyricsRaw: undefined }),
   ]);
 
   if (!sizeBytes) {
@@ -489,8 +788,8 @@ async function resolveGdStudioAudio(
     sizeBytes: sizeBytes || undefined,
     mimeType: 'audio/mpeg',
     isLikelyTrial: sizeBytes > 0 && sizeBytes < 700_000,
-    coverUrl,
-    lyricsRaw,
+    coverUrl: directNeteaseMeta.coverUrl || gdCover,
+    lyricsRaw: gdLyrics || directNeteaseMeta.lyricsRaw,
   };
 }
 
@@ -536,14 +835,18 @@ async function resolveKuwoAudio(
     };
   }
 
-  let sizeBytes = 0;
-  try {
-    const h = await fetch(audioUrl, { method: 'HEAD', signal });
-    const cl = Number(h.headers.get('content-length') || '0');
-    if (cl > 0) sizeBytes = cl;
-  } catch {
-    // ignore
-  }
+  const [sizeBytes, lyricsRaw] = await Promise.all([
+    (async () => {
+      try {
+        const h = await fetch(audioUrl, { method: 'HEAD', signal });
+        const cl = Number(h.headers.get('content-length') || '0');
+        return cl > 0 ? cl : 0;
+      } catch {
+        return 0;
+      }
+    })(),
+    fetchKuwoDirectLyrics(cleanId, signal),
+  ]);
 
   return {
     ok: true,
@@ -553,7 +856,63 @@ async function resolveKuwoAudio(
     sizeBytes: sizeBytes || undefined,
     mimeType: 'audio/mpeg',
     isLikelyTrial: sizeBytes > 0 && sizeBytes < 700_000,
+    lyricsRaw,
   };
+}
+
+async function resolveKugouAudio(
+  urlId: string,
+  picId: string | undefined,
+  lyricId: string | undefined,
+  preferredBr: number,
+  signal: AbortSignal
+): Promise<WebSongResolveResult> {
+  const albumId = picId || (lyricId && lyricId.includes(':') ? lyricId.split(':')[1] : '');
+  try {
+    const endpoint = `https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=${encodeURIComponent(
+      urlId
+    )}${albumId ? `&album_id=${encodeURIComponent(albumId)}` : ''}`;
+    const r = await fetch(endpoint, {
+      signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        Referer: 'https://www.kugou.com/',
+        Cookie: 'kg_mid=0123456789abcdef0123456789abcdef;',
+      },
+    });
+    if (r.ok) {
+      const json = (await r.json()) as {
+        data?: {
+          play_url?: string;
+          play_backup_url?: string;
+          img?: string;
+          lyrics?: string;
+          filesize?: number;
+          bitrate?: number;
+        };
+      };
+      const playUrl = json.data?.play_url || json.data?.play_backup_url || '';
+      if (playUrl && /^https?:\/\//i.test(playUrl)) {
+        const sizeBytes = Number(json.data?.filesize) || 0;
+        return {
+          ok: true,
+          source: 'kugou',
+          urlId,
+          audioUrl: playUrl,
+          bitrateKbps: Number(json.data?.bitrate) || undefined,
+          sizeBytes: sizeBytes || undefined,
+          mimeType: 'audio/mpeg',
+          isLikelyTrial: sizeBytes > 0 && sizeBytes < 700_000,
+          coverUrl: json.data?.img || undefined,
+          lyricsRaw: json.data?.lyrics?.trim() || undefined,
+        };
+      }
+    }
+  } catch {
+    // fall through to GDStudio
+  }
+
+  return await resolveGdStudioAudio('kugou', urlId, picId, lyricId, preferredBr, signal);
 }
 
 async function resolveAudiusAudio(
@@ -613,6 +972,9 @@ export async function resolveWebSongAudio(params: {
     }
     if (source === 'kuwo') {
       return await resolveKuwoAudio(urlId, controller.signal);
+    }
+    if (source === 'kugou') {
+      return await resolveKugouAudio(urlId, picId, lyricId, br, controller.signal);
     }
     if (source === 'audius') {
       return await resolveAudiusAudio(urlId, controller.signal);

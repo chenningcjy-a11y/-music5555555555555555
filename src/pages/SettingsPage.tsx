@@ -143,6 +143,8 @@ export const SettingsPage: React.FC = () => {
   const {
     personalization,
     updatePersonalization,
+    audioSettings,
+    updateAudioSettings,
     activePalette,
     tracks,
     savedAudioPresets,
@@ -150,6 +152,8 @@ export const SettingsPage: React.FC = () => {
     removePendingMvTimeline,
     resetLibrary,
     reloadAllLibraryData,
+    showLyricsInPlayer,
+    setShowLyricsInPlayer,
     setActivePage,
     showToast,
   } = useMusic();
@@ -172,7 +176,9 @@ export const SettingsPage: React.FC = () => {
   });
   const [inventory, setInventory] = useState<BackupLocalInventory | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
-  const [openAccordions, setOpenAccordions] = useState<Record<string, boolean>>({});
+  const [openAccordions, setOpenAccordions] = useState<Record<string, boolean>>({
+    visualizer: true,
+  });
   const toggleAccordion = useCallback((key: string) => {
     setOpenAccordions((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
@@ -820,6 +826,39 @@ export const SettingsPage: React.FC = () => {
         )}
       </section>
 
+      {/* Main Player Right-Side Lyrics Toggle (moved from main player action bar) */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 p-4 sm:px-6 sm:py-5">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={showLyricsInPlayer}
+          onClick={() => {
+            const next = !showLyricsInPlayer;
+            setShowLyricsInPlayer(next);
+            showToast(next ? '已开启主界面右侧歌词展示' : '已隐藏主界面右侧歌词');
+          }}
+          className="w-full flex items-center justify-between gap-4 text-left cursor-pointer"
+        >
+          <div className="space-y-1 min-w-0">
+            <h2 className="text-sm sm:text-base font-semibold text-white">主界面右侧歌词展示</h2>
+            <p className="text-xs text-white/55 leading-relaxed">
+              开启后在播放器主界面右侧显示实时同步歌词面板；关闭后专辑封面居中展示。
+            </p>
+          </div>
+          <span
+            className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+              showLyricsInPlayer ? 'bg-rose-500' : 'bg-white/20'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                showLyricsInPlayer ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </span>
+        </button>
+      </section>
+
       {/* Global MV Theater Skip Controls */}
       <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-4">
         <div className="space-y-1">
@@ -1246,14 +1285,24 @@ export const SettingsPage: React.FC = () => {
           <div className="flex items-center gap-3 min-w-0">
             <Waves className="w-5 h-5 shrink-0" style={{ color: activePalette.secondary }} />
             <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-semibold text-white">可视化与动画性能</h2>
+              <h2 className="text-sm sm:text-base font-semibold text-white">性能开关与可视化</h2>
               <p className="text-xs text-white/50 truncate mt-0.5">
-                {
-                  { low: '低功耗', balanced: '均衡流畅', high: '高帧绚丽' }[
+                {(() => {
+                  const disabledCount = [
+                    personalization.enableGlassBlur !== false,
+                    personalization.showBackgroundBlobs !== false,
+                    personalization.showBackgroundRipples !== false,
+                    personalization.showLiquidWave,
+                    personalization.mvBackgroundEnabled !== false,
+                    audioSettings.masterEnabled,
+                  ].filter((enabled) => !enabled).length;
+                  const modeLabel = { low: '低功耗', balanced: '均衡流畅', high: '高帧绚丽' }[
                     personalization.animationIntensity || 'balanced'
-                  ]
-                }{' '}
-                · 光晕 {personalization.glowIntensity ?? 65}%
+                  ];
+                  return disabledCount > 0
+                    ? `${modeLabel} · 已关闭 ${disabledCount} 项高耗能效果`
+                    : `${modeLabel} · 全部效果已开启 · 光晕 ${personalization.glowIntensity ?? 65}%`;
+                })()}
               </p>
             </div>
           </div>
@@ -1266,147 +1315,273 @@ export const SettingsPage: React.FC = () => {
 
         {openAccordions.visualizer && (
         <div className="px-5 pb-5 sm:px-6 sm:pb-6 pt-3 space-y-5 border-t border-white/8">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-white/55">
+              可按需单独关闭最耗性能的渲染与解码模块，修改后立即生效
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  updatePersonalization({
+                    enableGlassBlur: false,
+                    showBackgroundBlobs: false,
+                    showBackgroundRipples: false,
+                    showLiquidWave: false,
+                    dynamicBackgroundGlow: false,
+                    reducedMotion: true,
+                    animationIntensity: 'low',
+                  });
+                  showToast('已开启流畅省电模式（已关闭毛玻璃、动态背景与波浪画布）');
+                }}
+                className="min-h-[34px] px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-xs font-medium text-emerald-200 transition-colors cursor-pointer"
+              >
+                一键流畅省电
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  updatePersonalization({
+                    enableGlassBlur: true,
+                    showBackgroundBlobs: true,
+                    showBackgroundRipples: true,
+                    showLiquidWave: true,
+                    dynamicBackgroundGlow: true,
+                    reducedMotion: false,
+                    mvBackgroundEnabled: true,
+                    animationIntensity: 'balanced',
+                  });
+                  updateAudioSettings({ masterEnabled: true });
+                  showToast('已恢复默认视觉与音效开关');
+                }}
+                className="min-h-[34px] px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-xs text-white/80 hover:text-white transition-colors cursor-pointer"
+              >
+                全部恢复开启
+              </button>
+            </div>
+          </div>
 
-        <div>
-          <span className="text-xs text-white/70 block mb-2.5">
-            光环与波浪渲染强度（性能较低的平板可选「低功耗」以保持流畅）
-          </span>
-          <div className="grid grid-cols-3 gap-2.5 max-w-md">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             {(
               [
-                { id: 'low', label: '低功耗' },
-                { id: 'balanced', label: '均衡流畅' },
-                { id: 'high', label: '高帧绚丽' },
-              ] as { id: AnimationIntensity; label: string }[]
-            ).map((opt) => {
-              const active = personalization.animationIntensity === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() =>
-                    updatePersonalization({ animationIntensity: opt.id })
-                  }
-                  className={`py-2.5 px-3 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-white/15 border-white/30 text-white'
-                      : 'bg-white/[0.03] border-white/10 text-white/65 hover:text-white'
+                {
+                  key: 'enableGlassBlur',
+                  title: '全局毛玻璃模糊效果',
+                  desc: '关闭后移除全站高强度模糊与液态玻璃滤镜，改用半透明纯色层（对显卡提速最明显）',
+                  checked: personalization.enableGlassBlur !== false,
+                  onToggle: (next: boolean) => {
+                    updatePersonalization({ enableGlassBlur: next });
+                    showToast(next ? '已开启全局毛玻璃模糊' : '已关闭全局毛玻璃模糊');
+                  },
+                },
+                {
+                  key: 'showBackgroundBlobs',
+                  title: '动态背景流体光斑',
+                  desc: '关闭后隐藏 4 层超大渐变流动光斑，保留轻量静态深色渐变背景',
+                  checked: personalization.showBackgroundBlobs !== false,
+                  onToggle: (next: boolean) => {
+                    updatePersonalization({ showBackgroundBlobs: next });
+                    showToast(next ? '已开启背景流体光斑' : '已关闭背景流体光斑');
+                  },
+                },
+                {
+                  key: 'showBackgroundRipples',
+                  title: '动态背景水波纹画布',
+                  desc: '关闭后停止全屏实时水波纹 Canvas 重绘，减少每帧 GPU 绘制开销',
+                  checked: personalization.showBackgroundRipples !== false,
+                  onToggle: (next: boolean) => {
+                    updatePersonalization({ showBackgroundRipples: next });
+                    showToast(next ? '已开启背景水波纹' : '已关闭背景水波纹');
+                  },
+                },
+                {
+                  key: 'showLiquidWave',
+                  title: '底部多层液态音频波浪',
+                  desc: '关闭后停止底部随音频频谱起伏的实时波浪 Canvas 动画',
+                  checked: Boolean(personalization.showLiquidWave),
+                  onToggle: (next: boolean) => {
+                    updatePersonalization({ showLiquidWave: next });
+                    showToast(next ? '已开启底部液态波浪' : '已关闭底部液态波浪');
+                  },
+                },
+                {
+                  key: 'mvBackgroundEnabled',
+                  title: 'MV 视频背景渲染与解码',
+                  desc: '关闭后不再加载和解码高清 MV 视频，大幅降低显卡与内存占用',
+                  checked: personalization.mvBackgroundEnabled !== false,
+                  onToggle: (next: boolean) => {
+                    updatePersonalization({ mvBackgroundEnabled: next });
+                    showToast(next ? '已开启 MV 视频背景渲染' : '已关闭 MV 视频背景渲染');
+                  },
+                },
+                {
+                  key: 'dspMasterEnabled',
+                  title: '实时音效处理 (DSP)',
+                  desc: '关闭后旁路 7 段均衡器、环绕声、混响与压缩器，直通原始音频',
+                  checked: Boolean(audioSettings.masterEnabled),
+                  onToggle: (next: boolean) => {
+                    updateAudioSettings({ masterEnabled: next });
+                    showToast(next ? '已开启实时音效处理' : '已关闭实时音效处理（直通原声）');
+                  },
+                },
+                {
+                  key: 'dynamicBackgroundGlow',
+                  title: '背景流体随音乐响应',
+                  desc: '保持缓慢水流节奏，随低频与音量轻微呼吸起伏（关闭可省音频采样）',
+                  checked: Boolean(personalization.dynamicBackgroundGlow),
+                  onToggle: (next: boolean) => {
+                    updatePersonalization({ dynamicBackgroundGlow: next });
+                  },
+                },
+                {
+                  key: 'reducedMotion',
+                  title: '减少动态效果',
+                  desc: '开启后暂停连续背景流动，并自动兼容系统减弱动态效果选项',
+                  checked: Boolean(personalization.reducedMotion),
+                  onToggle: (next: boolean) => {
+                    updatePersonalization({ reducedMotion: next });
+                  },
+                },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                role="switch"
+                aria-checked={item.checked}
+                onClick={() => item.onToggle(!item.checked)}
+                className={`p-4 rounded-2xl border text-left transition-all cursor-pointer flex items-start justify-between gap-4 ${
+                  item.checked
+                    ? 'bg-white/[0.08] border-white/20'
+                    : 'bg-white/[0.025] border-white/10 hover:bg-white/[0.05]'
+                }`}
+              >
+                <div className="min-w-0 space-y-1">
+                  <span className="text-sm font-medium text-white block">{item.title}</span>
+                  <span className="text-xs text-white/55 block leading-relaxed">{item.desc}</span>
+                </div>
+                <span
+                  className={`relative w-11 h-6 rounded-full transition-colors shrink-0 mt-0.5 ${
+                    item.checked ? 'bg-rose-500' : 'bg-white/20'
                   }`}
                 >
-                  {opt.label}
-                </button>
-              );
-            })}
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                      item.checked ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </span>
+              </button>
+            ))}
           </div>
-        </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <label className="flex items-center justify-between p-4 rounded-2xl bg-white/[0.04] border border-white/10 cursor-pointer">
-            <div>
-              <span className="text-sm font-medium text-white block">
-                底部多层液态音频波浪
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+            <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10">
+              <span className="text-xs text-white/70 block mb-2.5">
+                渲染帧率与强度（低配设备推荐「低功耗」）
               </span>
-              <span className="text-xs text-white/55 block mt-0.5">
-                随音频频谱起伏流动的半透明发光液态波浪
-              </span>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'low', label: '低功耗' },
+                    { id: 'balanced', label: '均衡流畅' },
+                    { id: 'high', label: '高帧绚丽' },
+                  ] as { id: AnimationIntensity; label: string }[]
+                ).map((opt) => {
+                  const active = personalization.animationIntensity === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        updatePersonalization({ animationIntensity: opt.id })
+                      }
+                      className={`py-2 px-2.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white/15 border-white/30 text-white'
+                          : 'bg-white/[0.03] border-white/10 text-white/65 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <input
-              type="checkbox"
-              checked={personalization.showLiquidWave}
-              onChange={(e) =>
-                updatePersonalization({ showLiquidWave: e.target.checked })
-              }
-              className="accent-rose-500 w-4 h-4 shrink-0"
-            />
-          </label>
 
-          <label className="flex items-center justify-between p-4 rounded-2xl bg-white/[0.04] border border-white/10 cursor-pointer">
-            <div>
-              <span className="text-sm font-medium text-white block">
-                背景液态流体随音乐响应
-              </span>
-              <span className="text-xs text-white/55 block mt-0.5">
-                保持缓慢优雅水流节奏，随低频与音量轻微呼吸起伏
-              </span>
+            <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10 flex flex-col justify-center">
+              <div className="flex justify-between text-xs mb-2">
+                <span className="text-white/85">液态光影明度</span>
+                <span className="font-mono-tabular text-white/75">
+                  {personalization.glowIntensity}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={100}
+                value={personalization.glowIntensity}
+                disabled={
+                  !personalization.dynamicBackgroundGlow &&
+                  personalization.showBackgroundBlobs === false &&
+                  personalization.showBackgroundRipples === false
+                }
+                onChange={(e) =>
+                  updatePersonalization({ glowIntensity: Number(e.target.value) })
+                }
+                className="lumina-range w-full"
+              />
             </div>
-            <input
-              type="checkbox"
-              checked={personalization.dynamicBackgroundGlow}
-              onChange={(e) =>
-                updatePersonalization({ dynamicBackgroundGlow: e.target.checked })
-              }
-              className="accent-rose-500 w-4 h-4 shrink-0"
-            />
-          </label>
-
-          <label className="flex items-center justify-between p-4 rounded-2xl bg-white/[0.04] border border-white/10 cursor-pointer">
-            <div>
-              <span className="text-sm font-medium text-white block">
-                减少动态效果
-              </span>
-              <span className="text-xs text-white/55 block mt-0.5">
-                开启后暂停连续背景流动，并自动兼容系统减弱动态效果选项
-              </span>
-            </div>
-            <input
-              type="checkbox"
-              checked={Boolean(personalization.reducedMotion)}
-              onChange={(e) =>
-                updatePersonalization({ reducedMotion: e.target.checked })
-              }
-              className="accent-rose-500 w-4 h-4 shrink-0"
-            />
-          </label>
-
-          <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10 md:col-span-2">
-            <div className="flex justify-between text-xs mb-2">
-              <span className="text-white/85">液态光影明度</span>
-              <span className="font-mono-tabular text-white/75">
-                {personalization.glowIntensity}%
-              </span>
-            </div>
-            <input
-              type="range"
-              min={10}
-              max={100}
-              value={personalization.glowIntensity}
-              disabled={!personalization.dynamicBackgroundGlow}
-              onChange={(e) =>
-                updatePersonalization({ glowIntensity: Number(e.target.value) })
-              }
-              className="lumina-range w-full"
-            />
           </div>
-        </div>
         </div>
         )}
       </section>
 
-      {/* IndexedDB Storage Diagnostics & Management */}
-      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-4">
-        <div className="flex items-center justify-between gap-4 flex-wrap">
-          <div className="flex items-center gap-2.5">
-            <Database className="w-5 h-5" style={{ color: activePalette.primary }} />
-            <h2 className="text-base font-semibold text-white">本地存储管理 (IndexedDB)</h2>
+      {/* IndexedDB Storage Diagnostics & Management (Collapsible) */}
+      <section className="rounded-3xl bg-white/[0.045] backdrop-blur-xl border border-white/10 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleAccordion('storage')}
+          aria-expanded={Boolean(openAccordions.storage)}
+          className="w-full p-4 sm:px-6 sm:py-4 flex items-center justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Database className="w-5 h-5 shrink-0" style={{ color: activePalette.primary }} />
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-semibold text-white">
+                本地存储管理 (IndexedDB)
+              </h2>
+              <p className="text-xs text-white/50 truncate mt-0.5 font-mono-tabular">
+                {tracks.length} 首曲目 · 已用 {formatFileSize(storageInfo.usageBytes)} /{' '}
+                {(effectiveQuotaBytes / (1024 * 1024 * 1024)).toFixed(1)} GB
+              </p>
+            </div>
           </div>
+          <ChevronDown
+            className={`w-4 h-4 text-white/60 shrink-0 transition-transform duration-200 ${
+              openAccordions.storage ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleRequestPersistentQuota}
-              className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/16 border border-white/14 text-xs font-medium text-white/90 transition-colors cursor-pointer"
-            >
-              {storageInfo.persisted ? '持久化保护已开启 (100 GB)' : '申请 100 GB 持久化存储'}
-            </button>
-            <button
-              type="button"
-              onClick={refreshStorage}
-              className="p-2 rounded-xl bg-white/8 hover:bg-white/14 text-white/70 hover:text-white transition-colors cursor-pointer"
-              title="刷新存储空间统计"
-            >
-              <RefreshCw className="w-4 h-4" />
-            </button>
-          </div>
+        {openAccordions.storage && (
+        <div className="px-5 pb-5 sm:px-6 sm:pb-6 pt-3 space-y-4 border-t border-white/8">
+        <div className="flex items-center justify-end gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={handleRequestPersistentQuota}
+            className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/16 border border-white/14 text-xs font-medium text-white/90 transition-colors cursor-pointer"
+          >
+            {storageInfo.persisted ? '持久化保护已开启 (100 GB)' : '申请 100 GB 持久化存储'}
+          </button>
+          <button
+            type="button"
+            onClick={refreshStorage}
+            className="p-2 rounded-xl bg-white/8 hover:bg-white/14 text-white/70 hover:text-white transition-colors cursor-pointer"
+            title="刷新存储空间统计"
+          >
+            <RefreshCw className="w-4 h-4" />
+          </button>
         </div>
 
         <div className="space-y-2">
@@ -2174,6 +2349,8 @@ export const SettingsPage: React.FC = () => {
               </div>
             )}
           </div>
+        )}
+        </div>
         )}
       </section>
     </div>

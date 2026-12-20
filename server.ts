@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createAiRouter } from './server/ai/taskRoutes.ts';
+import { isValidBuiltInMdxModelId } from './src/audio/mdxDsp.ts';
 import {
   downloadRemoteImageAsDataUrl,
   searchArtistAvatarPortraits,
@@ -23,6 +24,7 @@ import {
   AiMatchQueryGroupInput,
   matchBestSongsWithAi,
 } from './server/musicAiMatch.ts';
+import { searchLyricsAcrossSources } from './server/lyricsSearch.ts';
 import {
   callProviderTextCompletion,
   extractJsonFromLlmText,
@@ -32,7 +34,11 @@ import {
   resolveEffectiveProviderWithKey,
 } from './server/ai/providerClient.ts';
 import {
+  abortStemUploadSession,
+  appendStemUploadChunk,
   cancelServerStemJob,
+  commitStemUploadSession,
+  createStemUploadSession,
   deleteServerStemJob,
   enqueueServerStemJob,
   ensureServerModelCached,
@@ -378,14 +384,16 @@ async function startServer() {
   );
 
   // Model metadata & cached ONNX weights download endpoint (avoids HuggingFace browser CORS)
-  app.get('/api/stems/model/status', async (_req, res) => {
-    const status = await getServerModelStatus();
+  app.get('/api/stems/model/status', async (req, res) => {
+    const modelId = typeof req.query.modelId === 'string' ? req.query.modelId : undefined;
+    const status = await getServerModelStatus(modelId);
     res.json(status);
   });
 
-  app.get('/api/stems/model', async (_req, res) => {
+  app.get('/api/stems/model', async (req, res) => {
     try {
-      const modelPath = await ensureServerModelCached();
+      const modelId = typeof req.query.modelId === 'string' ? req.query.modelId : undefined;
+      const modelPath = await ensureServerModelCached(modelId);
       const stat = await fsp.stat(modelPath);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Content-Length', String(stat.size));
@@ -398,7 +406,135 @@ async function startServer() {
     }
   });
 
-  // Persistent queued server-side AI stem separation endpoints
+  function sanitizeServerRefineOptions(
+    rawInput: unknown
+  ): import('./src/types/music.ts').StemSeparationRefineOptions | undefined {
+    let rawObj: Record<string, unknown> | null = null;
+    if (typeof rawInput === 'string' && rawInput.trim()) {
+      try {
+        const parsed = JSON.parse(rawInput);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          rawObj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return undefined;
+      }
+    } else if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+      rawObj = rawInput as Record<string, unknown>;
+    }
+    if (!rawObj) return undefined;
+
+    const qp =
+      rawObj.qualityPreset === 'ultra-clean' ||
+      rawObj.qualityPreset === 'preserve-harmony' ||
+      rawObj.qualityPreset === 'balanced'
+        ? rawObj.qualityPreset
+        : undefined;
+    const mdxModelId =
+      typeof rawObj.mdxModelId === 'string' && isValidBuiltInMdxModelId(rawObj.mdxModelId)
+        ? rawObj.mdxModelId
+        : undefined;
+    const clampOpt = (val: unknown, min: number, max: number) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : undefined;
+    };
+    return {
+      mdxModelId,
+      qualityPreset: qp,
+      subBassCutoffHz: clampOpt(rawObj.subBassCutoffHz, 0, 160),
+      bleedSuppression: clampOpt(rawObj.bleedSuppression, 0, 1),
+      centerVocalFocus: clampOpt(rawObj.centerVocalFocus, 0, 1),
+      deEsserStrength: clampOpt(rawObj.deEsserStrength, 0, 1),
+      reverbTailKeep: clampOpt(rawObj.reverbTailKeep, 0, 1),
+      overlapSamples: clampOpt(rawObj.overlapSamples, 16384, 131072),
+      aiProviderName:
+        typeof rawObj.aiProviderName === 'string'
+          ? rawObj.aiProviderName.slice(0, 80)
+          : undefined,
+      aiModelUsed:
+        typeof rawObj.aiModelUsed === 'string'
+          ? rawObj.aiModelUsed.slice(0, 120)
+          : undefined,
+      aiAdvisorSummary:
+        typeof rawObj.aiAdvisorSummary === 'string'
+          ? rawObj.aiAdvisorSummary.slice(0, 300)
+          : undefined,
+    };
+  }
+
+  // Chunked upload protocol (keeps each HTTP payload <= 4-8 MB so Cloud Run 32 MiB limit is never hit)
+  app.post(
+    '/api/stems/upload/init',
+    express.json({ limit: '1mb' }),
+    async (req, res) => {
+      try {
+        const body = req.body || {};
+        const ext = typeof body.ext === 'string' ? body.ext : 'bin';
+        const totalSize = Number(body.totalSize);
+        const totalChunks = Number(body.totalChunks);
+        const refineOptions = sanitizeServerRefineOptions(body.refineOptions);
+
+        const session = await createStemUploadSession({
+          ext,
+          totalSize,
+          totalChunks,
+          taskId: typeof body.taskId === 'string' ? body.taskId : undefined,
+          sourceTrackId: typeof body.trackId === 'string' ? body.trackId : undefined,
+          sourceTrackTitle: typeof body.title === 'string' ? body.title : undefined,
+          sourceTrackArtist: typeof body.artist === 'string' ? body.artist : undefined,
+          refineOptions,
+        });
+        res.json(session);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : '初始化分片上传会话失败',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/stems/upload/:uploadId/chunk',
+    express.raw({ type: '*/*', limit: '12mb' }),
+    async (req, res) => {
+      try {
+        const body = req.body as Buffer;
+        const index = Number(req.query.index);
+        if (!Buffer.isBuffer(body) || body.length === 0) {
+          res.status(400).json({ error: '未收到分片数据' });
+          return;
+        }
+        const info = await appendStemUploadChunk(req.params.uploadId, index, body);
+        res.json({ ok: true, ...info });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '接收音频分片失败';
+        const status = /不存在|过期/.test(msg) ? 404 : 400;
+        res.status(status).json({ error: msg });
+      }
+    }
+  );
+
+  app.post(
+    '/api/stems/upload/:uploadId/commit',
+    express.json({ limit: '256kb' }),
+    async (req, res) => {
+      try {
+        const job = await commitStemUploadSession(req.params.uploadId);
+        res.json({ jobId: job.id, job });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '提交分片合并任务失败';
+        const status = /不存在|过期/.test(msg) ? 404 : 400;
+        res.status(status).json({ error: msg });
+      }
+    }
+  );
+
+  app.delete('/api/stems/upload/:uploadId', async (req, res) => {
+    await abortStemUploadSession(req.params.uploadId);
+    res.json({ ok: true });
+  });
+
+  // Persistent queued server-side AI stem separation endpoints (direct single-shot fallback for small files / tests)
   app.post(
     '/api/stems/separate',
     express.raw({ type: '*/*', limit: '150mb' }),
@@ -419,47 +555,7 @@ async function startServer() {
         const sourceTrackArtist =
           typeof req.query.artist === 'string' ? req.query.artist : undefined;
 
-        let refineOptions: import('./src/types/music.ts').StemSeparationRefineOptions | undefined;
-        if (typeof req.query.refine === 'string' && req.query.refine.trim()) {
-          try {
-            const raw = JSON.parse(req.query.refine) as Record<string, unknown>;
-            if (raw && typeof raw === 'object') {
-              const qp =
-                raw.qualityPreset === 'ultra-clean' ||
-                raw.qualityPreset === 'preserve-harmony' ||
-                raw.qualityPreset === 'balanced'
-                  ? raw.qualityPreset
-                  : undefined;
-              const clampOpt = (val: unknown, min: number, max: number) => {
-                const n = Number(val);
-                return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : undefined;
-              };
-              refineOptions = {
-                qualityPreset: qp,
-                subBassCutoffHz: clampOpt(raw.subBassCutoffHz, 0, 160),
-                bleedSuppression: clampOpt(raw.bleedSuppression, 0, 1),
-                centerVocalFocus: clampOpt(raw.centerVocalFocus, 0, 1),
-                deEsserStrength: clampOpt(raw.deEsserStrength, 0, 1),
-                reverbTailKeep: clampOpt(raw.reverbTailKeep, 0, 1),
-                overlapSamples: clampOpt(raw.overlapSamples, 16384, 131072),
-                aiProviderName:
-                  typeof raw.aiProviderName === 'string'
-                    ? raw.aiProviderName.slice(0, 80)
-                    : undefined,
-                aiModelUsed:
-                  typeof raw.aiModelUsed === 'string'
-                    ? raw.aiModelUsed.slice(0, 120)
-                    : undefined,
-                aiAdvisorSummary:
-                  typeof raw.aiAdvisorSummary === 'string'
-                    ? raw.aiAdvisorSummary.slice(0, 300)
-                    : undefined,
-              };
-            }
-          } catch {
-            // Ignore malformed refine JSON and fall back to defaults
-          }
-        }
+        const refineOptions = sanitizeServerRefineOptions(req.query.refine);
 
         const job = await enqueueServerStemJob({
           audioBuffer: body,
@@ -542,9 +638,69 @@ async function startServer() {
       return;
     }
     const stat = await fsp.stat(targetPath);
-    res.setHeader('Content-Type', 'audio/wav');
-    res.setHeader('Content-Length', String(stat.size));
-    fs.createReadStream(targetPath).pipe(res);
+    const totalSize = stat.size;
+    const ext = path.extname(targetPath).toLowerCase();
+    res.setHeader('Content-Type', ext === '.flac' ? 'audio/flac' : 'audio/wav');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+
+    const rangeHeader = req.headers.range;
+    if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
+      const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+      if (!match) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+
+      let start = match[1] ? Number(match[1]) : NaN;
+      let end = match[2] ? Number(match[2]) : NaN;
+
+      if (Number.isNaN(start) && !Number.isNaN(end)) {
+        // Suffix byte range: bytes=-500
+        start = Math.max(0, totalSize - end);
+        end = totalSize - 1;
+      } else {
+        if (Number.isNaN(start)) start = 0;
+        if (Number.isNaN(end) || end >= totalSize) end = totalSize - 1;
+      }
+
+      if (start < 0 || start >= totalSize || end < start) {
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.status(416).end();
+        return;
+      }
+
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      res.flushHeaders();
+      const stream = fs.createReadStream(targetPath, {
+        start,
+        end,
+        highWaterMark: 64 * 1024,
+      });
+      stream.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
+      res.on('close', () => {
+        stream.destroy();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    res.flushHeaders();
+    const stream = fs.createReadStream(targetPath, { highWaterMark: 64 * 1024 });
+    stream.on('error', () => {
+      if (!res.destroyed) res.destroy();
+    });
+    res.on('close', () => {
+      stream.destroy();
+    });
+    stream.pipe(res);
   });
 
   app.use('/api/ai', createAiRouter());
@@ -562,22 +718,10 @@ async function startServer() {
     }
 
     try {
-      const [neteaseSettled, lrclibSettled] = await Promise.allSettled([
-        fetchNeteaseResults(q),
-        fetchLrclibResults(q, title || undefined, artist || undefined),
-      ]);
-
-      const neteaseList =
-        neteaseSettled.status === 'fulfilled' ? neteaseSettled.value : [];
-      const lrclibList =
-        lrclibSettled.status === 'fulfilled' ? lrclibSettled.value : [];
-
-      const combined = [...neteaseList, ...lrclibList].sort((a, b) => {
-        if (a.hasNativeTranslation && !b.hasNativeTranslation) return -1;
-        if (!a.hasNativeTranslation && b.hasNativeTranslation) return 1;
-        if (a.syncedLyrics && !b.syncedLyrics) return -1;
-        if (!a.syncedLyrics && b.syncedLyrics) return 1;
-        return 0;
+      const combined = await searchLyricsAcrossSources({
+        q,
+        title: title || undefined,
+        artist: artist || undefined,
       });
 
       res.json(combined);
@@ -664,7 +808,7 @@ async function startServer() {
   });
 
   // Multi-source full-web song search & MP3 stream/download proxy
-  const VALID_WEB_SOURCES = new Set<WebMusicSourceId>(['netease', 'joox', 'kuwo', 'audius']);
+  const VALID_WEB_SOURCES = new Set<WebMusicSourceId>(['netease', 'joox', 'kuwo', 'kugou', 'audius']);
 
   app.get('/api/music/search', async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -1123,6 +1267,7 @@ Guidelines for poetic beauty:
   });
   httpServer.keepAliveTimeout = 65_000;
   httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 600_000;
 }
 
 startServer().catch((err) => {

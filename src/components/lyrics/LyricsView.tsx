@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { LyricJumpStyle, LyricLine, TrackColorPalette } from '../../types/music';
 import { findActiveLyricIndex, parseLrc } from '../../utils/lrcParser';
+import { classifyLyricLeap, easeLyricJump } from '../../utils/motionTransitions';
 
 interface LyricsViewProps {
   lyricsRaw?: string;
@@ -29,6 +30,8 @@ interface LyricsViewProps {
   immersive?: boolean;
   liquidGlassActive?: boolean;
   jumpStyle?: LyricJumpStyle;
+  hideToolbar?: boolean;
+  reducedMotion?: boolean;
 }
 
 export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
@@ -49,6 +52,8 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
   immersive = false,
   liquidGlassActive = false,
   jumpStyle = 'silk',
+  hideToolbar = false,
+  reducedMotion = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
@@ -56,6 +61,12 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
   const [userScrolling, setUserScrolling] = useState(false);
   const userScrollTimerRef = useRef<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
+  const prevActiveIdxRef = useRef<number>(-1);
+  const leapTimerRef = useRef<number | null>(null);
+  const [leapState, setLeapState] = useState<{
+    idx: number;
+    dir: 'forward' | 'backward';
+  } | null>(null);
 
   const parsed = useMemo(() => parseLrc(lyricsRaw), [lyricsRaw]);
   const activeIdx = useMemo(
@@ -76,11 +87,30 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
       if (userScrollTimerRef.current) {
         window.clearTimeout(userScrollTimerRef.current);
       }
+      if (leapTimerRef.current) {
+        window.clearTimeout(leapTimerRef.current);
+      }
     };
   }, []);
 
+  useEffect(() => {
+    prevActiveIdxRef.current = -1;
+    setLeapState(null);
+  }, [lyricsRaw]);
+
   // Fluid rAF scroll interpolation keeping active lyric centered unless user is manually scrolling
   useEffect(() => {
+    const leap = classifyLyricLeap(prevActiveIdxRef.current, activeIdx);
+    prevActiveIdxRef.current = activeIdx;
+
+    if (leap.isBigLeap && leap.direction !== 'none' && !reducedMotion) {
+      setLeapState({ idx: activeIdx, dir: leap.direction });
+      if (leapTimerRef.current) window.clearTimeout(leapTimerRef.current);
+      leapTimerRef.current = window.setTimeout(() => {
+        setLeapState((cur) => (cur?.idx === activeIdx ? null : cur));
+      }, 640);
+    }
+
     if (activeIdx < 0 || userScrolling) {
       cancelSmoothScroll();
       return;
@@ -101,19 +131,24 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
     const delta = targetTop - startTop;
     if (Math.abs(delta) <= 2) return;
 
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    if (
+      reducedMotion ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
       container.scrollTop = targetTop;
       return;
     }
 
     cancelSmoothScroll();
-    const duration = Math.min(720, Math.max(460, 440 + Math.abs(delta) * 0.42));
+    const duration = leap.isBigLeap
+      ? Math.min(780, Math.max(520, 480 + Math.abs(delta) * 0.44))
+      : Math.min(720, Math.max(460, 440 + Math.abs(delta) * 0.42));
     const startTime = performance.now();
 
     const step = (now: number) => {
       const elapsed = now - startTime;
       const progress = Math.min(1, elapsed / duration);
-      const eased = 1 - Math.pow(1 - progress, 3.8);
+      const eased = easeLyricJump(progress, leap.isBigLeap);
       container.scrollTop = startTop + delta * eased;
 
       if (progress < 1) {
@@ -125,7 +160,7 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
 
     scrollRafRef.current = window.requestAnimationFrame(step);
     return cancelSmoothScroll;
-  }, [activeIdx, userScrolling, parsed.lines.length]);
+  }, [activeIdx, userScrolling, parsed.lines.length, reducedMotion]);
 
   const handleManualScroll = () => {
     cancelSmoothScroll();
@@ -177,6 +212,7 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
   return (
     <div className="flex flex-col h-full min-h-0">
       {/* Subtle lyric toolbar */}
+      {!hideToolbar && (
       <div
         className={`flex items-center justify-between gap-2 pb-3 shrink-0 transition-opacity duration-300 ${
           immersive
@@ -288,6 +324,7 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
           )}
         </div>
       </div>
+      )}
 
       {/* Empty state */}
       {parsed.lines.length === 0 ? (
@@ -404,7 +441,10 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
             }
 
             const cascadeDelayMs =
-              parsed.hasSyncedTimestamps && activeIdx >= 0 && !userScrolling
+              parsed.hasSyncedTimestamps &&
+              activeIdx >= 0 &&
+              !userScrolling &&
+              !leapState
                 ? Math.min(distance, 5) * 32
                 : 0;
 
@@ -426,7 +466,11 @@ export const LyricsView: React.FC<LyricsViewProps> = React.memo(({
                   immersive ? 'pl-5 pr-4 py-2.5' : 'pl-4 pr-3 py-2'
                 } ${opacityClass} ${flowTransformClass} ${
                   isActive && parsed.hasSyncedTimestamps
-                    ? `lumina-active-line-${jumpStyle}`
+                    ? reducedMotion
+                      ? ''
+                      : leapState && leapState.idx === idx
+                      ? `lumina-lyric-leap-${leapState.dir}`
+                      : `lumina-active-line-${jumpStyle}`
                     : ''
                 } ${
                   isActive

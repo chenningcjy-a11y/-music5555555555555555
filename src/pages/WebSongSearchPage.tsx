@@ -37,6 +37,7 @@ const SOURCE_TABS: { id: WebMusicSourceId | 'all'; label: string }[] = [
   { id: 'joox', label: 'JOOX 曲库' },
   { id: 'netease', label: '网易云音乐' },
   { id: 'kuwo', label: '酷我音乐' },
+  { id: 'kugou', label: '酷狗音乐' },
   { id: 'audius', label: 'Audius' },
 ];
 
@@ -44,6 +45,7 @@ const CHANNEL_ORDER: { id: WebMusicSourceId; label: string }[] = [
   { id: 'joox', label: 'JOOX 曲库' },
   { id: 'netease', label: '网易云音乐' },
   { id: 'kuwo', label: '酷我音乐' },
+  { id: 'kugou', label: '酷狗音乐' },
   { id: 'audius', label: 'Audius 全球曲库' },
 ];
 

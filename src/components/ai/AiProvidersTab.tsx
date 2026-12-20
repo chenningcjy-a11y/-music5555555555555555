@@ -1189,10 +1189,10 @@ export const AiProvidersTab: React.FC = () => {
               <div className="space-y-3.5">
                 <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3.5 text-xs text-white/75 leading-relaxed space-y-1.5">
                   <p className="font-medium text-white">
-                    内置 UVR MDX-Net (`Kim_Vocal_2.onnx`) 深度音源分离服务
+                    内置 UVR MDX-Net (`Voc_FT` / `Inst_HQ_4` / 双模型精分) 深度音源分离服务
                   </p>
                   <p>
-                    支持本地浏览器（WebGPU / WebAssembly）及服务端 ONNX Runtime 真实分离出独立人声与伴奏 WAV 音轨，采用能量守恒后处理与零分配 STFT 优化，无需填写外部 API Key。
+                    支持服务端 ONNX Runtime 多线程加速及本地浏览器（WebGPU / WASM 自动回退），真实分离出独立人声与伴奏（背景音乐与节拍）WAV 音轨，采用能量守恒后处理与零分配 STFT 优化，无需填写外部 API Key。
                   </p>
                 </div>
 

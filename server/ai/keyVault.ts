@@ -268,7 +268,7 @@ function createInitialVaultState(): VaultState {
     stemServices: [
       {
         id: 'stem-builtin-mdx',
-        name: '内置 UVR MDX-Net (Kim_Vocal_2)',
+        name: '内置 UVR MDX-Net 引擎 (Voc_FT / Inst_HQ_4)',
         kind: 'builtin-mdx',
         baseUrl: '/api/stems',
         endpointPath: '/separate',
@@ -351,6 +351,10 @@ async function loadVault(): Promise<VaultState> {
             } else {
               parsed.stemServices.unshift(hybridEntry);
             }
+          }
+          const builtinService = parsed.stemServices.find((s) => s.id === 'stem-builtin-mdx');
+          if (builtinService && builtinService.name.includes('Kim_Vocal_2')) {
+            builtinService.name = '内置 UVR MDX-Net 引擎 (Voc_FT / Inst_HQ_4)';
           }
           cachedVault = parsed;
           return cachedVault;

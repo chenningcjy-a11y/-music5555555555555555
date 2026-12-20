@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   Cpu,
   Disc,
   ExternalLink,
+  History,
   Loader2,
   Mic2,
   Music2,
@@ -18,11 +20,22 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { audioEngine } from '../../audio/AudioEngine';
+import {
+  DEFAULT_MDX_MODEL_ID,
+  getMdxModelDescriptor,
+  MDX_MODEL_OPTIONS,
+  normalizeBuiltInMdxModelId,
+} from '../../audio/mdxDsp';
+import { formatStemRefineChips } from '../../audio/musicLabMath';
 import { BUILTIN_GEMINI_PROVIDER_ID, useAi } from '../../context/AiContext';
 import { useConfirmDialog } from '../../context/ConfirmDialogContext';
 import { useMusic } from '../../context/MusicContext';
 import { useTaskCenter } from '../../context/TaskCenterContext';
-import { SeparationEngineMode, StemSeparationQuality } from '../../types/music';
+import {
+  BuiltInMdxModelId,
+  SeparationEngineMode,
+  StemSeparationQuality,
+} from '../../types/music';
 import { formatFileSize } from '../../utils/constants';
 
 const QUALITY_LABELS: Record<StemSeparationQuality, string> = {
@@ -39,9 +52,11 @@ export const StemSeparationPanel: React.FC = () => {
     audioSettings,
     updateAudioSettings,
     stemMetas,
+    stemVersionMetas,
     currentTrackStemMeta,
     separationEngineMode,
     setSeparationEngineMode,
+    activateStemVersion,
     removeTrackStems,
     togglePlayPause,
     setActivePage,
@@ -75,6 +90,17 @@ export const StemSeparationPanel: React.FC = () => {
   );
   const [selectedQuality, setSelectedQuality] =
     useState<StemSeparationQuality>('balanced');
+  const [selectedMdxModelId, setSelectedMdxModelId] = useState<BuiltInMdxModelId>(() => {
+    try {
+      return normalizeBuiltInMdxModelId(localStorage.getItem('lumina_mdx_model_id'));
+    } catch {
+      return DEFAULT_MDX_MODEL_ID;
+    }
+  });
+  const selectedModelDescriptor = useMemo(
+    () => getMdxModelDescriptor(selectedMdxModelId),
+    [selectedMdxModelId]
+  );
 
   useEffect(() => {
     if (stemServices.length === 0) return;
@@ -138,6 +164,13 @@ export const StemSeparationPanel: React.FC = () => {
     [stemMetas, targetTrack]
   );
 
+  const targetTrackVersions = useMemo(() => {
+    if (!targetTrack) return [];
+    const list = stemVersionMetas[targetTrack.id];
+    if (list && list.length > 0) return list;
+    return targetTrackStemMeta ? [targetTrackStemMeta] : [];
+  }, [stemVersionMetas, targetTrack, targetTrackStemMeta]);
+
   const activeTaskForTarget = targetTrack
     ? getActiveStemTaskForTrack(targetTrack.id)
     : undefined;
@@ -164,32 +197,47 @@ export const StemSeparationPanel: React.FC = () => {
   const hasCurrentStems = Boolean(currentTrackStemMeta);
   const stemsOutputActive = Boolean(audioSettings.stemModeActive && hasCurrentStems);
 
-  // Real-time 60fps per-stem AnalyserNode level meters
+  // Real-time per-stem AnalyserNode level meters (only runs while playing in active dual-stem mode)
   useEffect(() => {
+    if (!isPlaying || !stemsOutputActive) {
+      if (vocalMeterRef.current) vocalMeterRef.current.style.width = '0%';
+      if (instMeterRef.current) instMeterRef.current.style.width = '0%';
+      setVocalDbPct((prev) => (prev === 0 ? prev : 0));
+      setInstDbPct((prev) => (prev === 0 ? prev : 0));
+      return;
+    }
+
     let rafId = 0;
     let smoothV = 0;
     let smoothI = 0;
-    let frameCounter = 0;
+    let lastDrawAt = 0;
+    let lastTextAt = 0;
 
-    const tick = () => {
-      const levels = audioEngine.getStemLevels();
-      smoothV +=
-        (levels.vocalLevel - smoothV) * (levels.vocalLevel > smoothV ? 0.35 : 0.14);
-      smoothI +=
-        (levels.instrumentalLevel - smoothI) *
-        (levels.instrumentalLevel > smoothI ? 0.35 : 0.14);
+    const tick = (now: number) => {
+      if (now - lastDrawAt >= 32) {
+        lastDrawAt = now;
+        const levels = audioEngine.getStemLevels();
+        smoothV +=
+          (levels.vocalLevel - smoothV) * (levels.vocalLevel > smoothV ? 0.35 : 0.14);
+        smoothI +=
+          (levels.instrumentalLevel - smoothI) *
+          (levels.instrumentalLevel > smoothI ? 0.35 : 0.14);
 
-      if (vocalMeterRef.current) {
-        vocalMeterRef.current.style.width = `${Math.round(smoothV * 100)}%`;
-      }
-      if (instMeterRef.current) {
-        instMeterRef.current.style.width = `${Math.round(smoothI * 100)}%`;
-      }
+        const nextV = Math.round(smoothV * 100);
+        const nextI = Math.round(smoothI * 100);
 
-      frameCounter++;
-      if (frameCounter % 6 === 0) {
-        setVocalDbPct(Math.round(smoothV * 100));
-        setInstDbPct(Math.round(smoothI * 100));
+        if (vocalMeterRef.current) {
+          vocalMeterRef.current.style.width = `${nextV}%`;
+        }
+        if (instMeterRef.current) {
+          instMeterRef.current.style.width = `${nextI}%`;
+        }
+
+        if (now - lastTextAt >= 140) {
+          lastTextAt = now;
+          setVocalDbPct((prev) => (prev === nextV ? prev : nextV));
+          setInstDbPct((prev) => (prev === nextI ? prev : nextI));
+        }
       }
 
       rafId = requestAnimationFrame(tick);
@@ -197,7 +245,7 @@ export const StemSeparationPanel: React.FC = () => {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [isPlaying, stemsOutputActive]);
 
   const vocalGain = Math.max(0, Math.min(200, Math.round(audioSettings.vocalGain ?? 100)));
   const instGain = Math.max(
@@ -282,7 +330,7 @@ export const StemSeparationPanel: React.FC = () => {
     instGain === 100;
 
   return (
-    <section className="rounded-3xl bg-[#160818]/70 backdrop-blur-2xl border border-white/14 p-5 sm:p-6 space-y-5 shadow-[0_20px_60px_rgba(0,0,0,0.45)]">
+    <section className="rounded-3xl bg-[#160818]/78 backdrop-blur-lg border border-white/14 p-5 sm:p-6 space-y-5 shadow-[0_20px_60px_rgba(0,0,0,0.45)]">
       {/* Header + Standalone Original / Separated Toggle */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-start gap-3">
@@ -295,7 +343,7 @@ export const StemSeparationPanel: React.FC = () => {
                 AI 人声与伴奏分离及独立调节
               </h2>
               <span className="text-[11px] font-mono-tabular text-fuchsia-200/80">
-                UVR MDX-Net (Kim_Vocal_2)
+                {selectedModelDescriptor.shortLabel}
               </span>
             </div>
             <p className="text-xs text-white/60 mt-1">
@@ -320,7 +368,10 @@ export const StemSeparationPanel: React.FC = () => {
           <button
             type="button"
             disabled={!hasCurrentStems}
-            onClick={() => updateAudioSettings({ stemModeActive: true })}
+            onClick={() => {
+              audioEngine.resumeContext().catch(() => {});
+              updateAudioSettings({ stemModeActive: true });
+            }}
             title={
               hasCurrentStems
                 ? '切换当前播放歌曲至 AI 分离双轨混音'
@@ -431,13 +482,13 @@ export const StemSeparationPanel: React.FC = () => {
               className="bg-white/8 border border-white/12 rounded-xl px-2.5 py-1.5 text-[11px] text-white outline-none cursor-pointer"
             >
               <option value="auto" className="bg-[#1b0816] text-white">
-                自动（优先本地，受限转服务端）
-              </option>
-              <option value="local" className="bg-[#1b0816] text-white">
-                仅本地浏览器 (WebGPU/WASM)
+                自动（默认服务端 ONNX 加速，最稳定）
               </option>
               <option value="server" className="bg-[#1b0816] text-white">
                 服务端 ONNX 接口
+              </option>
+              <option value="local" className="bg-[#1b0816] text-white">
+                仅本地浏览器 (WebGPU/WASM)
               </option>
             </select>
           </div>
@@ -499,6 +550,32 @@ export const StemSeparationPanel: React.FC = () => {
 
           {selectedService?.kind !== 'remote-demucs-http' && (
             <div className="space-y-1">
+              <span className="text-[11px] text-white/55 block">内置 AI 分离模型</span>
+              <select
+                value={selectedMdxModelId}
+                onChange={(e) => {
+                  const nextId = normalizeBuiltInMdxModelId(e.target.value);
+                  setSelectedMdxModelId(nextId);
+                  try {
+                    localStorage.setItem('lumina_mdx_model_id', nextId);
+                  } catch {
+                    // ignore storage failure
+                  }
+                }}
+                aria-label="选择内置 AI 音源分离模型"
+                className="w-full bg-white/8 border border-white/12 rounded-xl px-2.5 py-1.5 text-[11px] text-white outline-none cursor-pointer"
+              >
+                {MDX_MODEL_OPTIONS.map((m) => (
+                  <option key={m.id} value={m.id} className="bg-[#1b0816] text-white">
+                    {m.shortLabel} — {m.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {selectedService?.kind !== 'remote-demucs-http' && (
+            <div className="space-y-1">
               <span className="text-[11px] text-white/55 block">分离策略 / 精细度</span>
               <select
                 value={selectedQuality}
@@ -537,6 +614,7 @@ export const StemSeparationPanel: React.FC = () => {
                       ? selectedAiProviderId
                       : undefined,
                   qualityPreset: selectedQuality,
+                  mdxModelId: selectedMdxModelId,
                 })
               }
               className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 shadow-lg transition-transform active:scale-95 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
@@ -547,7 +625,7 @@ export const StemSeparationPanel: React.FC = () => {
               {targetTrackStemMeta ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5" />
-                  <span>重新分离</span>
+                  <span>再次分离 (保留旧记录)</span>
                 </>
               ) : (
                 <>
@@ -615,20 +693,20 @@ export const StemSeparationPanel: React.FC = () => {
               type="button"
               onClick={async () => {
                 const ok = await confirmDanger({
-                  title: '清除已分离音轨缓存',
-                  message: `确定要删除「${targetTrack.title}」的 AI 分离人声与伴奏缓存吗？`,
-                  detail: '清除后可释放本地存储空间，再次使用人声/伴奏独立混音需要重新执行分离。',
-                  confirmLabel: '确认清除缓存',
+                  title: '清空该曲目全部已分离版本',
+                  message: `确定要删除「${targetTrack.title}」保存的全部 ${targetTrackVersions.length} 份 AI 分离记录与缓存吗？`,
+                  detail: '如只想删除其中某个模型版本，请在下方历史记录列表中单独删除对应版本。',
+                  confirmLabel: '确认全部清除',
                   tone: 'danger',
                 });
                 if (!ok) return;
                 await removeTrackStems(targetTrack.id);
               }}
-              title="删除该曲目的分离音轨缓存"
+              title="清空该曲目的全部分离记录"
               className="min-h-[40px] px-3 py-2 rounded-xl bg-white/6 hover:bg-white/12 border border-white/10 text-xs text-white/70 hover:text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>清除缓存</span>
+              <span>清空全部记录</span>
             </button>
           )}
 
@@ -706,6 +784,128 @@ export const StemSeparationPanel: React.FC = () => {
               </div>
             </div>
           )}
+
+        {/* Preserved Separation History & Parameters */}
+        {targetTrack && targetTrackVersions.length > 0 && (
+          <div className="pt-3 border-t border-white/10 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-white/80 font-medium flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5 text-fuchsia-300" />
+                <span>
+                  已保留分离历史与模型参数（共 {targetTrackVersions.length} 份记录 · 再次分离自动保留旧记录）
+                </span>
+              </span>
+            </div>
+
+            <div className="space-y-2 max-h-72 overflow-y-auto lumina-scroll pr-1">
+              {targetTrackVersions.map((ver, idx) => {
+                const isActiveVer =
+                  ver.versionId && targetTrackStemMeta?.versionId
+                    ? ver.versionId === targetTrackStemMeta.versionId
+                    : ver.createdAt === targetTrackStemMeta?.createdAt &&
+                      ver.modelId === targetTrackStemMeta?.modelId;
+                const chips = formatStemRefineChips(ver);
+                const createdStr = ver.createdAt
+                  ? new Date(ver.createdAt).toLocaleString('zh-CN', {
+                      month: '2-digit',
+                      day: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    })
+                  : '—';
+
+                return (
+                  <div
+                    key={ver.versionId || `${ver.trackId}-${ver.createdAt}-${idx}`}
+                    className={`rounded-xl p-3 border space-y-2 ${
+                      isActiveVer
+                        ? 'bg-fuchsia-500/[0.1] border-fuchsia-400/35'
+                        : 'bg-white/[0.03] border-white/10'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-semibold text-white">{ver.modelName}</span>
+                          {isActiveVer && (
+                            <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-300/40 text-[10px] text-fuchsia-100 font-medium">
+                              当前启用
+                            </span>
+                          )}
+                          <span className="text-[11px] font-mono-tabular text-white/50">
+                            {createdStr}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-mono-tabular text-white/60">
+                          {ver.engineUsed === 'local-webgpu'
+                            ? '本地 WebGPU'
+                            : ver.engineUsed === 'local-wasm'
+                            ? '本地 WASM'
+                            : '服务端 ONNX'}
+                          {' · '}人声 {formatFileSize(ver.vocalSizeBytes)} + 伴奏{' '}
+                          {formatFileSize(ver.instrumentalSizeBytes)}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {!isActiveVer && ver.versionId && (
+                          <button
+                            type="button"
+                            onClick={() => void activateStemVersion(targetTrack.id, ver.versionId!)}
+                            className="px-2.5 py-1.5 rounded-lg bg-fuchsia-500/25 hover:bg-fuchsia-500/40 border border-fuchsia-400/35 text-[11px] text-white flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>启用此版本</span>
+                          </button>
+                        )}
+                        {ver.versionId && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ok = await confirmDanger({
+                                title: '删除此条分离记录',
+                                message: `确定仅删除「${targetTrack.title}」的「${ver.modelName}」(${createdStr}) 这条分离记录吗？`,
+                                detail: '其余历史分离版本与原始歌曲将完整保留。',
+                                confirmLabel: '确认删除该版本',
+                                tone: 'danger',
+                              });
+                              if (!ok) return;
+                              await removeTrackStems(targetTrack.id, ver.versionId);
+                            }}
+                            title="仅删除这一条历史记录"
+                            className="px-2 py-1.5 rounded-lg bg-white/6 hover:bg-rose-500/25 border border-white/10 text-[11px] text-white/65 hover:text-rose-100 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {chips.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {chips.map((chip) => (
+                          <span
+                            key={chip.label}
+                            className="px-2 py-0.5 rounded-md bg-black/35 border border-white/10 text-[10px] font-mono-tabular text-white/75"
+                          >
+                            {chip.label}：{chip.value}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {ver.aiAdvisorSummary && (
+                      <p className="text-[11px] text-fuchsia-200/80 leading-relaxed">
+                        AI 声学协同策略：{ver.aiAdvisorSummary}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Stacked Vocal (Pink-Purple) & Instrumental (Blue-Purple) Dual Track Controls */}
@@ -941,7 +1141,7 @@ export const StemSeparationPanel: React.FC = () => {
               : 'bg-white/[0.04] border-white/10 text-white/75 hover:text-white hover:bg-white/[0.08]'
           }`}
         >
-          仅伴奏试听
+          纯伴奏 / 背景节拍
         </button>
 
         <button

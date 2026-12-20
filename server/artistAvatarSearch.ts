@@ -17,9 +17,9 @@ export interface ArtistAvatarSearchResult {
   error?: string;
 }
 
-const MAX_IMAGE_BYTES = 2.5 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 4.5 * 1024 * 1024;
 const SEARCH_TIMEOUT_MS = 4500;
-const DOWNLOAD_TIMEOUT_MS = 5000;
+const DOWNLOAD_TIMEOUT_MS = 7000;
 
 function isPrivateOrBlockedIp(ip: string): boolean {
   if (!ip) return true;
